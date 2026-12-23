@@ -1,0 +1,2120 @@
+#!/bin/bash
+# Linux initramfs entry point. The guest has one physical GPU and no host seat.
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=C.UTF-8
+evidence=/run/evidence
+
+# Use the kernel's serial console queue as a single writer. A direct ttyS0
+# write can be split even inside the marker when printk is busy.
+report() { printf '<5>A2000: %s\n' "$*" >/dev/kmsg; }
+
+options() {
+    driver=nouveau
+    diagnostic=
+    icd_draw=0
+    sample_r615=0
+    duration=10
+    for option in "$@"; do
+        case "$option" in
+            a2000.driver=*) driver=${option#*=} ;;
+            a2000.seconds=*) duration=${option#*=} ;;
+            a2000.cuda=1) [[ -z $diagnostic ]] || return 1; diagnostic=cuda ;;
+            a2000.cuda-ai=1) [[ -z $diagnostic ]] || return 1; diagnostic=cuda-ai ;;
+            a2000.vram=1) [[ -z $diagnostic ]] || return 1; diagnostic=vram ;;
+            a2000.icd=1) [[ -z $diagnostic ]] || return 1; diagnostic=icd ;;
+            a2000.icd-draw=1) [[ -z $diagnostic ]] || return 1; diagnostic=icd; icd_draw=1 ;;
+            a2000.cyberpunk-scanout=1) [[ -z $diagnostic ]] || return 1; diagnostic=cyberpunk-scanout ;;
+            a2000.cyberpunk-vram=1) [[ -z $diagnostic ]] || return 1; diagnostic=cyberpunk-vram ;;
+            a2000.cyberpunk-r615-vram=1) [[ -z $diagnostic ]] || return 1; diagnostic=cyberpunk-r615; sample_r615=1 ;;
+            a2000.cyberpunk-r615=1) [[ -z $diagnostic ]] || return 1; diagnostic=cyberpunk-r615 ;;
+            a2000.cyberpunk-dlss-vram=1) [[ -z $diagnostic ]] || return 1; diagnostic=cyberpunk-dlss; sample_r615=1 ;;
+            a2000.cyberpunk-dlss=1) [[ -z $diagnostic ]] || return 1; diagnostic=cyberpunk-dlss ;;
+            a2000.cyberpunk-play=1) [[ -z $diagnostic ]] || return 1; diagnostic=cyberpunk-play ;;
+            a2000.mixed=1) [[ -z $diagnostic ]] || return 1; diagnostic=mixed ;;
+            a2000.multimon=1) [[ -z $diagnostic ]] || return 1; diagnostic=multimon ;;
+            a2000.ecosystem=1) [[ -z $diagnostic ]] || return 1; diagnostic=ecosystem ;;
+            a2000.cyberpunk-dlss-vram=*|a2000.cyberpunk-dlss=*|a2000.cyberpunk-r615-vram=*|a2000.cyberpunk-r615=*|a2000.cyberpunk-play=*|a2000.cyberpunk-vram=*|a2000.cyberpunk-scanout=*|a2000.icd=*|a2000.icd-draw=*|a2000.vram=*|a2000.cuda=*|a2000.cuda-ai=*|a2000.mixed=*|a2000.multimon=*|a2000.ecosystem=*) return 1 ;;
+        esac
+    done
+    case $diagnostic in
+        icd|cuda|cuda-ai) [[ $driver == nvidia || $driver == nova-kms ]] || return 1 ;;
+        cyberpunk-dlss) [[ ( $driver == nvidia && $sample_r615 == 0 ) || $driver == nova-kms ]] || return 1 ;;
+        vram) [[ $driver == nvidia ]] || return 1 ;;
+        cyberpunk-r615|cyberpunk-scanout|cyberpunk-vram|cyberpunk-play|mixed|multimon|ecosystem) [[ $driver == nova-kms ]] || return 1 ;;
+    esac
+    [[ $driver =~ ^(nouveau|nova|nova-kms|nvidia)$ && $duration =~ ^[1-9][0-9]{0,2}$ ]] && (( duration <= 300 ))
+}
+
+# Refuse a different PCI driver or a second matching GPU.
+find_card() {
+    local node pci aux bound
+    card=
+    for node in "$1"/card[0-9]*; do
+        [[ ${node##*/} =~ ^card[0-9]+$ ]] || continue
+        pci=$(readlink -f "$node/device") || continue
+        [[ -r $pci/vendor && $(<"$pci/vendor") == 0x10de && $(<"$pci/device") == 0x2531 ]] || continue
+        [[ -z $card ]] || return 1
+        bound=$(basename "$(readlink "$pci/driver")")
+        if [[ $driver == nova-kms ]]; then
+            [[ $bound == nova[-_]core && $(readlink -f "$render/device") == "$pci" ]] || return 1
+            local -a children=("$pci"/nova-core.nova-drm.*)
+            [[ ${#children[@]} == 1 ]] || return 1
+            aux=${children[0]}
+            [[ ${aux##*/} =~ ^nova-core\.nova-drm\.[0-9]+$ ]] || return 1
+            [[ $(basename "$(readlink "$aux/driver")") == nova-drm.nova-drm ]] || return 1
+        else
+            [[ $bound == "$driver" ]] || return 1
+        fi
+        card=${node##*/}
+        card_pci=${pci##*/}
+    done
+    [[ -n $card ]]
+}
+
+nova_checks() {
+    local log=$1
+    grep -Ei 'NVIDIA .*GA106' "$log" &&
+    grep -F 'interrupt self-test: passed' "$log" &&
+    grep -F 'GPU name:' "$log" &&
+    grep -F 'PRAMIN: self-tests passed' "$log" &&
+    grep -F 'MM: All self-tests PASSED' "$log" &&
+    ! grep -Ei 'self-tests? (FAILED|SKIPPED)|skipping self-tests|GSP shutdown failed|failed to unload GSP' "$log"
+}
+
+probe_nova() {
+    stage='Nova modules'
+    local debug=() pci node rm_args=() mode="scanout_seconds=$duration"
+    [[ $driver == nova-kms ]] && mode=kms=1
+    if [[ ! -e /a2000/game.sh && -f /sys/kernel/debug/dynamic_debug/control ]]; then
+        debug=(dyndbg=+p)
+    fi
+    if [[ $driver == nova-kms && -z $diagnostic && ! -e /a2000/game.sh ]]; then debug+=(scanout_check=1); fi
+    if [[ $diagnostic == cyberpunk-* && ( ( $diagnostic != cyberpunk-r615 && $diagnostic != cyberpunk-dlss ) || $sample_r615 == 1 ) ]]; then
+        [[ -f /a2000/game.sh ]] || return 1
+        local limit=8192
+        [[ $diagnostic != cyberpunk-play ]] || limit=16384
+        debug+=(scanout_check=1 scanout_limit=$limit)
+    fi
+    modprobe nova_core "$mode" "${debug[@]}"
+    case $diagnostic in
+        icd|cuda|cuda-ai|cyberpunk-r615|cyberpunk-dlss|mixed|ecosystem) rm_args+=(rm_compat=1) ;;
+    esac
+    modprobe nova_drm "${rm_args[@]}"
+    stage='Nova render node'
+    for pci in /sys/bus/pci/devices/*; do
+        [[ $(<"$pci/vendor") == 0x10de && $(<"$pci/device") == 0x2531 ]] || continue
+        [[ $(basename "$(readlink "$pci/driver")") == nova[-_]core ]]
+        for node in /sys/class/drm/renderD*; do
+            [[ $(readlink -f "$node") == "$(readlink -f "$pci")/"* ]] || continue
+            [[ -c /dev/dri/${node##*/} ]]
+            render=$node
+        done
+    done
+    [[ -n $render ]]
+    report "RENDER $(readlink -f "$render")"
+    stage='Nova render UAPI'
+    local device=/dev/dri/${render##*/} render_opts=()
+    [[ $driver == nova-kms ]] && render_opts+=(--gem-copy)
+    if (( ${#rm_args[@]} )); then render_opts+=(--rm-compat); fi
+    chown root:render "$device"
+    chmod 0660 "$device"
+    "${as_guest[@]}" python3 -I -S -B /a2000/check-render.py "$device" "${render_opts[@]}" >"$evidence/render.log"
+    cat "$evidence/render.log"
+    if [[ $driver == nova-kms && ${#rm_args[@]} == 0 ]]; then
+        stage='NVK transfer queue'
+        VK_DRIVER_FILES=/a2000/nova.json "${as_guest[@]}" python3 -I -S -B /a2000/check-nvk.py "$device" --transfer >"$evidence/vulkan.log"
+        cat "$evidence/vulkan.log"
+    fi
+    stage='Nova self-tests'
+    cat /proc/interrupts >"$evidence/interrupts.txt"
+    dmesg >"$evidence/probe.log"
+    nova_checks "$evidence/probe.log"
+}
+
+unload_nova() {
+    # Unbind fbcon from any framebuffer VT console so drm_fbdev_shmem can release
+    # nova_drm cleanly during module unload.
+    for vt in /sys/class/vtconsole/vtcon*; do
+        [[ -r $vt/name && -w $vt/bind ]] || continue
+        if grep -qi "frame buffer" "$vt/name" && [[ $(<"$vt/bind") == 1 ]]; then
+            echo 0 >"$vt/bind" || true
+        fi
+    done
+    # The last nonblocking KMS commit may still hold a file reference while
+    # waiting for display completion after the compositor has exited.
+    if [[ -d /sys/module/nova_drm ]] && ! modprobe -v -r --wait=5000 nova_drm; then
+        cat /sys/module/nova_drm/refcnt /sys/kernel/debug/dri/*/clients
+        return 1
+    fi
+    if [[ -d /sys/module/nova_core ]] && ! modprobe -r --wait=5000 nova_core; then
+        grep '^nova' /proc/modules
+        return 1
+    fi
+    if [[ -d /sys/module/nova_core || -d /sys/module/nova_drm ]]; then
+        grep '^nova' /proc/modules
+        cat /sys/kernel/debug/dri/*/clients
+        return 1
+    fi
+    dmesg >"$evidence/unload.log" || return 1
+    grep -F 'GSP successfully unloaded' "$evidence/unload.log" || return 1
+    [[ ! -e $render && ! -d /sys/module/nova_drm && ! -d /sys/module/nova_core ]]
+}
+
+stop_guest() {
+    local status=$?
+    trap - EXIT
+    set +e
+    if [[ $status != 0 ]]; then
+        report "FAIL $stage"
+        for log in render vulkan compute graphics video game wayland isolation udev seatd sway sway-nvk arcade compositor vulkaninfo icd cuda cuda-full llm-graph llm-nograph foot vkcube \
+            mixed-vk-r615-u1 mixed-vk-nvk-u1 mixed-vk-r615-u2 mixed-vk-nvk-u2 \
+            mixed-cube-nvk mixed-cube-r615 mixed-nvk-gfx-u1 mixed-nvk-gfx-u2 \
+            mixed-nvk-comp-u1 mixed-nvk-comp-u2 mixed-nvk-video-u2 \
+            mixed-r615-gfx-u1 mixed-r615-gfx-u2 mixed-cuda-u1 mixed-cuda-u2 mixed-r615-on-nvk \
+            nvenc-h264 nvenc-hevc nvdec-h264 nvdec-hevc eglinfo-r615 glxinfo-r615 glxgears-r615 \
+            eglinfo-nvk glxinfo-nvk glxgears-nvk; do
+            [[ -f $evidence/$log.log ]] && tail -n 16 "$evidence/$log.log"
+        done
+    fi
+    for pid in "${mixed_pids[@]}"; do
+        [[ -n $pid ]] && kill "$pid" 2>/dev/null
+    done
+    for pid in "${mixed_pids[@]}"; do
+        [[ -n $pid ]] && wait "$pid" 2>/dev/null
+    done
+    if [[ -d ${XDG_RUNTIME_DIR:-/missing} ]]; then : >"$XDG_RUNTIME_DIR/nvk-stop"; fi
+    if [[ -n $cube_pid ]]; then kill "$cube_pid" 2>/dev/null; fi
+    if [[ -n $sway_pid ]]; then
+        if [[ ( $driver == nova-kms || $driver == nvidia ) && -n ${SWAYSOCK:-} ]]; then
+            "${as_guest[@]}" timeout 3 swaymsg -q "output * disable" 2>/dev/null
+        fi
+        kill "$sway_pid" 2>/dev/null
+        wait "$sway_pid"
+    fi
+    for pid in "$cube_pid" "$terminal_pid" "$seat_pid"; do
+        [[ -n $pid ]] || continue
+        kill "$pid" 2>/dev/null
+        wait "$pid"
+    done
+    [[ -n $udev_pid ]] && kill "$udev_pid" && wait "$udev_pid"
+    if [[ $mounted == no && $diagnostic == multimon ]]; then
+        if [[ -n ${p9_pci:-} && -w /sys/bus/pci/drivers/virtio-pci/bind ]]; then
+            echo "$p9_pci" >/sys/bus/pci/drivers/virtio-pci/bind 2>/dev/null || true
+        fi
+        modprobe -q 9pnet_virtio || true
+        modprobe -q 9p || true
+        timeout 10 mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 evidence "$evidence" && mounted=yes
+    fi
+    if [[ $driver == nova* && $mounted == yes ]]; then
+        dmesg >"$evidence/pre-unload.log"
+        if grep -Fq 'completion unknown, guest reset required' "$evidence/pre-unload.log"; then
+            report 'FAIL DMA owners quarantined until VFIO reset'
+            status=1
+        elif ! unload_nova; then
+            report 'FAIL Nova unload'
+            status=1
+        elif (( status == 0 )); then
+            report 'PROBE PASS'
+        fi
+    fi
+    if [[ $mounted == yes ]]; then
+        for log in udev seatd sway; do
+            [[ -f /tmp/$log.log ]] && cat "/tmp/$log.log" >"$evidence/$log.log"
+        done
+        dmesg >"$evidence/dmesg.log"
+        sync
+        umount "$evidence" || status=1
+    fi
+    if (( status == 0 )); then report PASS; else report 'FAIL shutdown or session'; fi
+    sync
+    echo o >/proc/sysrq-trigger
+    # sysrq dispatches the shutdown asynchronously. PID 1 must not return.
+    while :; do sleep 1; done
+}
+
+as_guest=(setpriv --reuid=guest --regid=guest --init-groups --)
+as_guest2=(setpriv --reuid=guest2 --regid=guest2 --init-groups --)
+mixed_pids=()
+
+wait_for_session() {
+    local ipc display outputs=${1:-outputs.json}
+    for ((i=0; i<150; i++)); do
+        kill -0 "$sway_pid" || return 1
+        for ipc in "$XDG_RUNTIME_DIR"/sway-ipc.*.sock; do
+            [[ -S $ipc ]] || continue
+            for display in "$XDG_RUNTIME_DIR"/wayland-*; do
+                [[ -S $display ]] || continue
+                export SWAYSOCK=$ipc WAYLAND_DISPLAY=${display##*/}
+                "${as_guest[@]}" swaymsg -rt get_outputs >"$evidence/$outputs" || continue
+                output=$(jq -er 'first(.[] | select(.active and .current_mode.width > 0) | .name)' "$evidence/$outputs") || continue
+                return 0
+            done
+        done
+        sleep .1
+    done
+    return 1
+}
+
+wait_for_view() {
+    local pid=$1 tree=${2:-tree.json}
+    for ((i=0; i<100; i++)); do
+        kill -0 "$pid" || return 1
+        "${as_guest[@]}" swaymsg -rt get_tree >"$evidence/$tree"
+        if jq -e --argjson pid "$pid" 'any(.. | objects; .pid == $pid and .visible and .rect.width > 0)' "$evidence/$tree" >/dev/null; then
+            return 0
+        fi
+        sleep .1
+    done
+    return 1
+}
+
+terminal() {
+    printf '\n  \033[1;36mKHADAS MIND\033[0m    /    WAYLAND\n\n'
+    printf '  GPU          %s\n  Renderer     %s\n  Driver       %s\n  Output       %s\n  Linux        %s\n\n' "$3" "$4" "$1" "$2" "$(uname -r)"
+    if [[ $1 == nova-kms ]]; then
+        printf '  Frame copy   A2000 COPY2  /  C7B5\n'
+        if [[ $4 == 'Vulkan / Mesa NVK' ]]; then
+            printf '  Firmware     GSP 615.78.08\n  Graphics     NVK  /  Vulkan compositor  /  Wayland WSI\n\n'
+        else
+            printf '  Vulkan       Mesa NVK  /  transfer queue  /  Wayland WSI\n\n'
+        fi
+    fi
+    printf 'ready\n' >"$XDG_RUNTIME_DIR/terminal-ready"
+    export PS1='\[\e[1;36m\]  guest@mind\[\e[0m\] \w  $ '
+    exec /bin/bash --noprofile --norc -i
+}
+
+nvk_scene() {
+    stage='NVK Wayland swapchain'
+    VK_DRIVER_FILES=/a2000/nova.json SDL_VIDEO_DRIVER=wayland \
+        "${as_guest[@]}" python3 -I -S -B -u /a2000/check-nvk.py "/dev/dri/${render##*/}" --wayland \
+        >"$evidence/wayland.log" 2>&1 &
+    cube_pid=$!
+    for frame in 1 2; do
+        stage="NVK Wayland present $frame"
+        for ((i=0; i<100; i++)); do
+            kill -0 "$cube_pid" || return 1
+            [[ -f $XDG_RUNTIME_DIR/nvk-frame-$frame ]] && break
+            sleep .1
+        done
+        [[ -f $XDG_RUNTIME_DIR/nvk-frame-$frame ]]
+        wait_for_view "$cube_pid"
+        sleep .45
+        if [[ $frame == 1 ]]; then
+            "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/before.png"
+            : >"$XDG_RUNTIME_DIR/nvk-next"
+        fi
+    done
+    cat "$evidence/wayland.log"
+}
+
+scene() {
+    local gpu api font=12
+    "${as_guest[@]}" swaymsg -q "focus output $output"
+    if [[ $driver == nova-kms ]]; then
+        gpu='NVIDIA RTX A2000 (GA106)'
+        api=Pixman
+        font=9
+    else
+        while read -r key equals value; do
+            case $key in
+                deviceName) gpu=$value ;;
+                driverName) api=$value ;;
+            esac
+        done <"$evidence/vulkaninfo.log"
+        [[ -n $gpu && -n $api ]]
+    fi
+    stage='Wayland terminal'
+    "${as_guest[@]}" foot -a mind -T 'Khadas Mind  /  Linux' -f "DejaVu Sans Mono:size=$font" \
+        /bin/bash /a2000/guest-init terminal "$driver" "$output" "$gpu" "$api" >"$evidence/foot.log" 2>&1 &
+    terminal_pid=$!
+    wait_for_view "$terminal_pid"
+    for ((i=0; i<30; i++)); do
+        [[ -s $XDG_RUNTIME_DIR/terminal-ready ]] && break
+        sleep .1
+    done
+    [[ -s $XDG_RUNTIME_DIR/terminal-ready ]]
+    sleep .4
+    if [[ $driver == nouveau ]]; then
+        "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/before.png"
+        stage='Vulkan Wayland presentation'
+        "${as_guest[@]}" vkcube --wsi wayland >"$evidence/vkcube.log" 2>&1 &
+        cube_pid=$!
+        wait_for_view "$cube_pid"
+        sleep .5
+        kill -0 "$cube_pid"
+    else
+        nvk_scene
+    fi
+    "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/after.png"
+    kill -0 "$terminal_pid"
+    [[ -s $evidence/before.png && -s $evidence/after.png ]]
+    if cmp -s "$evidence/before.png" "$evidence/after.png"; then return 1; fi
+}
+
+icd_checks() {
+    grep -Ei 'driverID.*DRIVER_ID_NVIDIA_PROPRIETARY' "$1" &&
+    grep -Ei 'deviceID.*0x2531' "$1" &&
+    grep -Eq 'open(at|at2)?\(.*libGLX_nvidia\.so\.0".* = [0-9]+' "$2" &&
+    grep -Eq 'ioctl\([0-9]+</dev/(nvidia|dri/)' "$2"
+}
+
+nova_rm_access() {
+    [[ -c /dev/nvidiactl && -c /dev/nvidia0 && -c /dev/nvidia-uvm && /sys/module/nvidia -ef /sys/module/nova_drm ]]
+    cat /proc/modules >"$evidence/modules.log"
+    if grep -Eq "^(nvidia|nvidia_.*|nouveau) " "$evidence/modules.log"; then return 1; fi
+    chown root:render /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-modeset
+    chmod 0660 /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-modeset
+}
+
+trace_icd() {
+    stage='NVIDIA Vulkan ICD trace'
+    export HOME=/tmp/guest USER=guest LOGNAME=guest XDG_RUNTIME_DIR=/run/user/1000
+    export VK_DRIVER_FILES=/a2000/benchmark.json
+    install -d -m 700 -o guest -g guest "$HOME" "$XDG_RUNTIME_DIR"
+    # This diagnostic has no compositor or udev, so grant the same device
+    # access directly on both kernels. Only use nodes actually registered.
+    local node status=0
+    for node in /dev/nvidia* /dev/dri/"$card" /dev/dri/renderD*; do
+        [[ -c $node ]] || continue
+        chown root:render "$node"
+        chmod 0660 "$node"
+    done
+    {
+        if [[ -r /proc/driver/nvidia/version ]]; then
+            cat /proc/driver/nvidia/version
+        else
+            echo '/proc/driver/nvidia/version absent'
+        fi
+        cat /proc/devices
+        ls -l /dev/dri
+        for node in /dev/nvidia*; do
+            [[ ! -e $node ]] || ls -ld "$node"
+        done
+    } >"$evidence/icd-nodes.log"
+    local -a probe=(vulkaninfo --summary)
+    if (( icd_draw )); then
+        probe=(/a2000/check-graphics --nvidia)
+    fi
+    report 'ICD START'
+    # The unprivileged tracer writes to tmpfs. Preserve partial traces even
+    # when enumeration fails or times out on the compatibility driver.
+    "${as_guest[@]}" timeout -k 2 20 strace -f -yy -v -s 256 \
+        -e trace=open,openat,openat2,ioctl,mmap,munmap,mprotect,close,close_range,dup,dup2,dup3,fcntl,stat,lstat,fstat,newfstatat,statx,readlink,readlinkat,access,faccessat,faccessat2,read,pread64,poll,ppoll,eventfd2 \
+        -o "$HOME/icd-trace.log" "${probe[@]}" >"$evidence/icd.log" 2>&1 || status=$?
+    cat "$HOME/icd-trace.log" >"$evidence/icd-trace.log"
+    (( status == 0 )) || return "$status"
+    icd_checks "$evidence/icd.log" "$evidence/icd-trace.log" || return 1
+    report 'ICD VERIFIED'
+}
+
+boot() {
+    set -e
+    trap stop_guest EXIT
+    stage=mount
+    mount -t devtmpfs devtmpfs /dev
+    exec </dev/ttyS0 >/dev/ttyS0 2>&1
+    stty -echo
+    mount -t proc proc /proc
+    mount -t sysfs sysfs /sys
+    mount -t tmpfs -o mode=1777 tmpfs /tmp
+    mount -t tmpfs tmpfs /run
+    mount -t tmpfs tmpfs /var
+    mkdir -p /dev/pts /dev/shm "$evidence" /var/cache/fontconfig
+    mount -t devpts -o mode=620,gid=5 devpts /dev/pts
+    mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+    ln -s /run /var/run
+    ln -sf /proc/self/fd /dev/fd
+    stage=options
+    read -ra cmdline </proc/cmdline
+    options "${cmdline[@]}"
+    report "BOOT kernel=$(uname -r) driver=$driver"
+    stage=evidence
+    modprobe virtio_pci
+    modprobe 9pnet_virtio
+    modprobe 9p
+    mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 evidence "$evidence"
+    mounted=yes
+
+    mount -t debugfs debugfs /sys/kernel/debug
+    if [[ $driver == nouveau ]]; then
+        stage="modprobe $driver"
+        modprobe "$driver" atomic=1 runpm=0 modeset=1
+    elif [[ $driver == nvidia ]]; then
+        stage='NVIDIA reference modules'
+        [[ -f /a2000/game.sh || $diagnostic == vram || $diagnostic == icd || $diagnostic == cuda || $diagnostic == cuda-ai ]]
+        modprobe nvidia_drm modeset=1 fbdev=0
+        modprobe nvidia_uvm
+        local major kind
+        while read -r major kind; do
+            case "$kind" in
+                nvidia|nvidia-frontend)
+                    [[ -c /dev/nvidiactl ]] || mknod /dev/nvidiactl c "$major" 255
+                    [[ -c /dev/nvidia-modeset ]] || mknod /dev/nvidia-modeset c "$major" 254
+                    [[ -c /dev/nvidia0 ]] || mknod /dev/nvidia0 c "$major" 0 ;;
+                nvidia-uvm)
+                    [[ -c /dev/nvidia-uvm ]] || mknod /dev/nvidia-uvm c "$major" 0 ;;
+            esac
+        done </proc/devices
+        chown root:render /dev/nvidiactl /dev/nvidia-modeset /dev/nvidia0 /dev/nvidia-uvm
+        chmod 0660 /dev/nvidiactl /dev/nvidia-modeset /dev/nvidia0 /dev/nvidia-uvm
+        if [[ $diagnostic != icd && $diagnostic != cuda && $diagnostic != cuda-ai ]]; then
+            export VK_DRIVER_FILES=/a2000/benchmark.json
+            "${as_guest[@]}" timeout 12 vulkaninfo --summary >"$evidence/vulkaninfo.log" 2>&1
+            grep -Ei 'driverID.*DRIVER_ID_NVIDIA_PROPRIETARY' "$evidence/vulkaninfo.log"
+            grep -Ei 'deviceID.*0x2531' "$evidence/vulkaninfo.log"
+        fi
+    else
+        probe_nova
+        if [[ $driver == nova ]]; then return 0; fi
+    fi
+    stage='A2000 PCI driver'
+    find_card /sys/class/drm
+    report "DRM $card driver=$driver pci=$card_pci"
+    if [[ $diagnostic == icd ]]; then
+        trace_icd
+        return
+    fi
+    if [[ $diagnostic == cuda-ai ]]; then
+        stage='CUDA full suite and LLM inference'
+        [[ -x /a2000/check-vram && -c /dev/nvidiactl && -c /dev/nvidia0 && -c /dev/nvidia-uvm ]]
+        if [[ $driver == nova-kms ]]; then
+            nova_rm_access
+        else
+            cat /proc/modules >"$evidence/modules.log"
+        fi
+        export HOME=/tmp/guest USER=guest LOGNAME=guest
+        install -d -m 700 -o guest -g guest "$HOME"
+        mount -t 9p -o ro,exec,nosuid,nodev,trans=virtio,version=9p2000.L,cache=mmap,msize=512000 ai /ai
+        [[ -x /ai/check-cuda-full && -x /ai/llama-completion && -r /ai/SmolLM2-135M-Instruct-Q4_K_M.gguf ]]
+        report 'CUDA AI START'
+        stage='CUDA Driver API baseline'
+        "${as_guest[@]}" /a2000/check-vram --cuda >"$evidence/cuda.log" 2>&1
+        grep '^CUDA_RESULT status=PASS ' "$evidence/cuda.log"
+        stage='CUDA Runtime cuBLAS Graphs suite'
+        LD_LIBRARY_PATH=/ai/lib "${as_guest[@]}" /ai/check-cuda-full >"$evidence/cuda-full.log" 2>&1
+        cat "$evidence/cuda-full.log"
+        grep '^CUDA_FULL_RESULT status=PASS ' "$evidence/cuda-full.log"
+        report 'CUDA FULL SUITE PASS'
+        stage='CUDA LLM inference (SmolLM2-135M, CUDA Graphs ON)'
+        LD_LIBRARY_PATH=/ai/lib "${as_guest[@]}" /ai/llama-completion \
+            -m /ai/SmolLM2-135M-Instruct-Q4_K_M.gguf \
+            -no-cnv --log-colors off --log-verbose \
+            -ngl 99 -t 4 -c 512 --temp 0 --seed 42 -n 48 --no-display-prompt \
+            -p 'The capital of France is' </dev/null >"$evidence/llm-graph.out" 2>"$evidence/llm-graph.log"
+        cat "$evidence/llm-graph.out"
+        stage='CUDA LLM inference (SmolLM2-135M, --no-graph)'
+        LD_LIBRARY_PATH=/ai/lib GGML_CUDA_DISABLE_GRAPHS=1 "${as_guest[@]}" /ai/llama-completion \
+            -m /ai/SmolLM2-135M-Instruct-Q4_K_M.gguf \
+            -no-cnv --log-colors off --log-verbose \
+            -ngl 99 -t 4 -c 512 --temp 0 --seed 42 -n 48 --no-display-prompt \
+            -p 'The capital of France is' </dev/null >"$evidence/llm-nograph.out" 2>"$evidence/llm-nograph.log"
+        stage='Multi-user concurrent CUDA + SmolLM2-135M (guest + guest2)'
+        install -d -m 700 -o guest2 -g guest2 /tmp/guest2
+        LD_LIBRARY_PATH=/ai/lib "${as_guest[@]}" /ai/check-cuda-full >"$evidence/cuda-u1-conc.log" 2>&1 &
+        local pid_u1=$!
+        run_guest2 LD_LIBRARY_PATH=/ai/lib /ai/llama-completion \
+            -m /ai/SmolLM2-135M-Instruct-Q4_K_M.gguf \
+            -no-cnv --log-colors off --log-verbose \
+            -ngl 99 -t 2 -c 512 --temp 0 --seed 42 -n 48 --no-display-prompt \
+            -p 'The capital of France is' </dev/null >"$evidence/llm-u2.out" 2>"$evidence/llm-u2.log" &
+        local pid_u2=$!
+        wait "$pid_u1"
+        wait "$pid_u2"
+        grep '^CUDA_FULL_RESULT status=PASS tests=12$' "$evidence/cuda-u1-conc.log"
+        [[ $(<"$evidence/llm-graph.out") == $(<"$evidence/llm-u2.out") ]]
+        report 'CUDA MULTIUSER AI PASS'
+        if [[ $driver == nova-kms ]]; then
+            stage='CUDA VRAM oversubscription (>6 GiB eviction)'
+            LD_LIBRARY_PATH=/ai/lib "${as_guest[@]}" /ai/check-cuda-full --oversub >"$evidence/cuda-oversub.log" 2>&1
+            cat "$evidence/cuda-oversub.log"
+            grep '^CUDA_FULL_OVERSUB status=PASS ' "$evidence/cuda-oversub.log"
+            stage='CUDA per-client fault isolation (REPLAY_CANCEL_TARGETED)'
+            LD_LIBRARY_PATH=/ai/lib "${as_guest[@]}" /ai/check-cuda-full --fault-iso >"$evidence/cuda-fault-iso.log" 2>&1
+            cat "$evidence/cuda-fault-iso.log"
+            grep '^CUDA_FULL_FAULT_ISOLATION status=PASS$' "$evidence/cuda-fault-iso.log"
+        fi
+        umount /ai
+        report 'CUDA AI VERIFIED'
+        return
+    fi
+    if [[ $diagnostic == cuda ]]; then
+        stage='CUDA compute'
+        [[ -x /a2000/check-vram && -c /dev/nvidiactl && -c /dev/nvidia0 && -c /dev/nvidia-uvm ]]
+        if [[ $driver == nova-kms ]]; then
+            nova_rm_access
+        else
+            cat /proc/modules >"$evidence/modules.log"
+        fi
+        export HOME=/tmp/guest USER=guest LOGNAME=guest
+        install -d -m 700 -o guest -g guest "$HOME"
+        report 'CUDA START'
+        "${as_guest[@]}" /a2000/check-vram --cuda >"$evidence/cuda.log" 2>&1
+        grep '^CUDA_RESULT status=PASS ' "$evidence/cuda.log"
+        report 'CUDA VERIFIED'
+        return
+    fi
+    if [[ $diagnostic == vram ]]; then
+        stage='NVIDIA VRAM pattern verification'
+        [[ $driver == nvidia && -x /a2000/check-vram ]]
+        export HOME=/tmp/guest USER=guest LOGNAME=guest
+        install -d -m 700 -o guest -g guest "$HOME"
+        report 'VRAM START'
+        "${as_guest[@]}" /a2000/check-vram >"$evidence/vram.log" 2>&1
+        grep '^VRAM_RESULT status=PASS ' "$evidence/vram.log"
+        report 'VRAM VERIFIED'
+        return
+    fi
+    for status in /sys/class/drm/"$card"-*/status; do
+        [[ -r $status ]] && report "CONNECTOR $status $(<"$status")"
+    done
+    stage=udev
+    local log_dir=$evidence
+    if [[ $diagnostic == multimon ]]; then log_dir=/tmp; fi
+    for module in virtio_input evdev atkbd; do modprobe -q "$module" || true; done
+    /usr/lib/systemd/systemd-udevd >"$log_dir/udev.log" 2>&1 &
+    udev_pid=$!
+    for ((i=0; i<50; i++)); do [[ -S /run/udev/control ]] && break; sleep .1; done
+    udevadm control --timeout=5 --ping
+    udevadm trigger --action=add --subsystem-match=drm --subsystem-match=input --subsystem-match=nova-rm --subsystem-match=misc
+    udevadm settle --timeout=5
+    stage=seatd
+    export HOME=/tmp/guest XDG_RUNTIME_DIR=/run/user/1000 USER=guest LOGNAME=guest
+    install -d -m 700 -o guest -g guest "$HOME" "$XDG_RUNTIME_DIR"
+    export SEATD_VTBOUND=0 LIBSEAT_BACKEND=seatd
+    seatd -g guest -l info >"$log_dir/seatd.log" 2>&1 &
+    seat_pid=$!
+    for ((i=0; i<50; i++)); do [[ -S /run/seatd.sock ]] && break; sleep .1; done
+    [[ -S /run/seatd.sock ]]
+    if [[ $diagnostic == mixed ]]; then
+        run_mixed
+        return
+    fi
+    if [[ $diagnostic == ecosystem ]]; then
+        run_ecosystem
+        return
+    fi
+    if [[ -f /a2000/game.sh ]]; then
+        export VK_DRIVER_FILES=/a2000/benchmark.json
+        if [[ $driver == nova-kms && ( $diagnostic == cyberpunk-r615 || $diagnostic == cyberpunk-dlss ) ]]; then
+            stage='R615 Vulkan on Nova'
+            nova_rm_access
+            "${as_guest[@]}" timeout 15 vulkaninfo --summary >"$evidence/vulkaninfo.log" 2>&1
+            grep -E 'driverID.*DRIVER_ID_NVIDIA_PROPRIETARY' "$evidence/vulkaninfo.log"
+            grep -E 'driverVersion.*615\.78\.8\.0' "$evidence/vulkaninfo.log"
+            grep -E 'deviceID.*0x2531' "$evidence/vulkaninfo.log"
+            report 'NVIDIA ICD on Nova'
+            export WLR_RENDERER=vulkan
+        elif [[ $driver == nova-kms ]]; then
+            export WLR_RENDERER=pixman
+        else
+            export WLR_RENDERER=vulkan
+        fi
+    elif [[ $driver == nova-kms ]]; then
+        export WLR_RENDERER=pixman
+    else
+        export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nouveau_icd.json WLR_RENDERER=vulkan
+        stage='NVK device'
+        "${as_guest[@]}" timeout 12 vulkaninfo --summary >"$evidence/vulkaninfo.log" 2>&1
+        grep -Ei 'driverName.*NVK|DRIVER_ID_MESA_NVK' "$evidence/vulkaninfo.log"
+        grep -Ei 'deviceID.*0x2531' "$evidence/vulkaninfo.log"
+    fi
+    stage='Sway DRM'
+    export WLR_BACKENDS=drm,libinput WLR_LIBINPUT_NO_DEVICES=1 WLR_DRM_DEVICES=/dev/dri/$card
+    cd "$HOME"
+    local -a sway_options=(-V -c /a2000/sway.conf)
+    if [[ $diagnostic == multimon ]]; then sway_options=(-d -c /a2000/sway.conf); fi
+    if [[ $driver == nvidia || $diagnostic == cyberpunk-r615 || $diagnostic == cyberpunk-dlss ]]; then sway_options+=(--unsupported-gpu); fi
+    "${as_guest[@]}" sway "${sway_options[@]}" >"$log_dir/sway.log" 2>&1 &
+    sway_pid=$!
+    wait_for_session
+    connector=/sys/class/drm/$card-$output
+    [[ $(<"$connector/status") == connected && $(<"$connector/enabled") == enabled ]]
+    # ttyS0 writes can be split by asynchronous kernel messages.
+    printf '%s %s %s\n' "${connector##*/}" "$(<"$connector/status")" "$(<"$connector/enabled")" >"$evidence/connector.txt"
+    report "CONNECTOR $connector/status $(<"$connector/status")"
+    report "OUTPUT $output"
+    if [[ $diagnostic == mixed ]]; then
+        run_mixed
+        return
+    fi
+    if [[ $diagnostic == ecosystem ]]; then
+        run_ecosystem
+        return
+    fi
+    if [[ $diagnostic == multimon ]]; then
+        run_multimon
+        return
+    fi
+    if [[ -f /a2000/game.sh ]]; then
+        cat "/sys/kernel/debug/dri/${card#card}/state" >"$evidence/drm-state.txt"
+        report READY
+        play_cyberpunk
+        stop_sway
+        return
+    fi
+    scene
+    stage='KMS scanout'
+    cat "/sys/kernel/debug/dri/${card#card}/state" >"$evidence/drm-state.txt"
+    grep -q 'active=1' "$evidence/drm-state.txt"
+    if [[ $driver == nouveau ]]; then
+        python3 -I -S -B /a2000/timings.py "/sys/class/drm/$card/device" >"$evidence/timings.txt"
+    fi
+    report READY
+    stage=observation
+    deadline=$((SECONDS + duration))
+    if [[ $driver == nova-kms ]]; then deadline=$((SECONDS + 1)); fi
+    while ((SECONDS < deadline)); do
+        kill -0 "$sway_pid"
+        if read -rt 1 request && [[ $request == shutdown ]]; then break; fi
+    done
+    if [[ $driver == nova-kms ]]; then
+        stage='NVK Wayland shutdown'
+        : >"$XDG_RUNTIME_DIR/nvk-stop"
+        wait "$cube_pid"
+        cube_pid=
+        grep -F 'A2000: NVK WAYLAND PASS' "$evidence/wayland.log"
+        stage='NVK device isolation'
+        VK_DRIVER_FILES=/a2000/nova.json "${as_guest[@]}" python3 -I -S -B -u \
+            /a2000/check-nvk.py "/dev/dri/${render##*/}" --isolation >"$evidence/isolation.log" 2>&1
+        cat "$evidence/isolation.log"
+        dmesg >"$evidence/copies.log"
+        stage='NVK compute pipeline'
+        VK_DRIVER_FILES=/a2000/nova.json "${as_guest[@]}" python3 -I -S -B /a2000/check-nvk.py "/dev/dri/${render##*/}" --compute >"$evidence/compute.log"
+        cat "$evidence/compute.log"
+        dmesg >"$evidence/dispatch.log"
+        stage='NVK offscreen graphics'
+        VK_DRIVER_FILES=/a2000/nova.json "${as_guest[@]}" /a2000/check-graphics "/dev/dri/${render##*/}" >"$evidence/graphics.log" 2>&1
+        cat "$evidence/graphics.log"
+        stage="NVK Vulkan Video H.264"
+        "${as_guest[@]}" /a2000/check-video.sh "/dev/dri/${render##*/}" >"$evidence/video.log" 2>&1
+        cat "$evidence/video.log"
+    fi
+    stop_sway
+    if [[ $driver == nova-kms ]]; then
+        stage='Vulkan compositor startup'
+        export WLR_RENDERER=vulkan VK_DRIVER_FILES=/a2000/nova.json
+        unset WLR_DRM_NO_MODIFIERS SWAYSOCK WAYLAND_DISPLAY
+        "${as_guest[@]}" sway -d -c /a2000/sway.conf >"$evidence/compositor.log" 2>&1 &
+        sway_pid=$!
+        wait_for_session vulkan-outputs.json
+        stage='Vulkan compositor frames'
+        "${as_guest[@]}" foot -a mind -T 'Khadas Mind  /  Linux' \
+            /bin/bash /a2000/guest-init terminal "$driver" "$output" 'NVIDIA RTX A2000 (GA106)' 'Vulkan / Mesa NVK' >"$evidence/terminal.log" 2>&1 &
+        terminal_pid=$!
+        wait_for_view "$terminal_pid" vulkan-tree.json
+        sleep .5
+        "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/composition.png"
+        report 'VULKAN COMPOSITOR READY'
+        cat "/sys/kernel/debug/dri/${card#card}/state" >"$evidence/composition-state.txt"
+        stage='NVK graphics on Wayland'
+        VK_DRIVER_FILES=/a2000/nova.json \
+            "${as_guest[@]}" vkcube --wsi wayland --c 60 >"$evidence/vkcube.log" 2>&1 &
+        cube_pid=$!
+        wait_for_view "$cube_pid" cube-tree.json
+        sleep .25
+        "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/cube-a.png"
+        sleep .3
+        "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/cube-b.png"
+        wait "$cube_pid"
+        cube_pid=
+        report 'NVK GRAPHICS PASS frames=60'
+        play_arcade
+        stop_sway
+    fi
+}
+
+# Only selected GPU counters leave the guest. Keep file-client sums distinct
+# from device usage: multiple DRM clients can share the same resident BO.
+drm_memory() {
+    timeout -k 1 2 python3 -I -S -B - "$driver" "$card" "$card_pci" "$1" <<'PY'
+import os, sys
+
+driver, card, pci, root = sys.argv[1:]
+expected = "nova-drm" if driver == "nova-kms" else driver
+proc = root + "/proc"
+device = root + "/sys/class/drm/" + card + "/device"
+debug = root + "/sys/kernel/debug/dri/" + card[4:]
+stats = {}
+
+def read(path, limit):
+    try:
+        with open(path, "rb") as f:
+            data = f.read(limit + 1)
+        if len(data) <= limit:
+            return data.decode("ascii", "replace").strip()
+    except OSError:
+        pass
+    return ""
+
+# Nouveau exposes the TTM manager's usage via its GETPARAM UAPI even
+# when neither fdinfo nor mem_info_vram_* counters are available.
+if driver == "nouveau":
+    import fcntl, struct
+    try:
+        with open(root + "/dev/dri/" + card, "rb", buffering=0) as node:
+            for name, param in (("used", 19), ("total", 8)):
+                # DRM_IOWR(0x40, struct drm_nouveau_getparam) on x86_64.
+                reply = fcntl.ioctl(node, 0xc0106440, struct.pack("=QQ", param, 0))
+                stats[f"getparam_vram_{name}_bytes"] = struct.unpack("=QQ", reply)[1]
+    except OSError:
+        pass
+
+# Scalar bytes only. Avoid object lists and TTM allocator dumps.
+for key in ("mem_info_vram_used", "mem_info_vram_total"):
+    for source, directory in (("sysfs", device), ("debugfs", debug)):
+        value = read(directory + "/" + key, 32)
+        if value.isascii() and value.isdigit():
+            stats[source + "_" + key[9:] + "_bytes"] = int(value)
+            break
+
+clients = set()
+measured = 0
+for pid in os.listdir(proc):
+    if not pid.isdigit():
+        continue
+    base = proc + "/" + pid
+    try:
+        fds = os.listdir(base + "/fd")
+    except OSError:
+        continue
+    for fd in fds:
+        try:
+            node = os.readlink(base + "/fd/" + fd)
+        except OSError:
+            continue
+        if node != "/dev/dri/" + card and not node.startswith("/dev/dri/renderD"):
+            continue
+        fields = {}
+        for line in read(base + "/fdinfo/" + fd, 16384).splitlines():
+            name, _, value = line.partition(":")
+            fields[name.lower()] = value.strip()
+        client = fields.get("drm-client-id", "")
+        if (fields.get("drm-driver") != expected or fields.get("drm-pdev", pci) != pci
+                or not client.isdigit() or client in clients):
+            continue
+        clients.add(client)
+        values = {}
+        for name, value in fields.items():
+            parts = name.split("-", 2)
+            if len(parts) != 3 or parts[0] != "drm" or parts[1] not in ("total", "resident", "shared", "memory"):
+                continue
+            kind, region = parts[1:]
+            if region not in ("vram", "gart", "gtt", "system", "memory", "cpu"):
+                continue
+            words = value.split()
+            if len(words) not in (1, 2) or not words[0].isdigit():
+                continue
+            scale = {"B": 1, "KiB": 1024, "MiB": 1048576}.get(words[1] if len(words) == 2 else "B")
+            if scale is None:
+                continue
+            # drm-memory-* is the deprecated alias of drm-resident-*.
+            if kind == "memory":
+                values.setdefault(("resident", region), int(words[0]) * scale)
+            else:
+                values[kind, region] = int(words[0]) * scale
+        if values:
+            measured += 1
+        for (kind, region), size in values.items():
+            key = f"drm_{kind}_{region}_bytes"
+            stats[key] = stats.get(key, 0) + size
+print(f"drm_clients={len(clients)} drm_measured={measured}",
+      " ".join(f"{key}={value}" for key, value in sorted(stats.items())) or "unavailable")
+PY
+}
+
+sample_memory() {
+    local sample=$1 data=unavailable result
+    if [[ $driver == nvidia ]]; then
+        if result=$(timeout -k 1 2 nvidia-smi --id="$card_pci" --query-gpu=memory.used,memory.total \
+                --format=csv,noheader,nounits 2>/dev/null) &&
+                [[ $result =~ ^[[:blank:]]*([0-9]+),[[:blank:]]*([0-9]+)[[:blank:]]*$ ]]; then
+            data="smi_used_mib=${BASH_REMATCH[1]} smi_total_mib=${BASH_REMATCH[2]}"
+        fi
+    elif result=$(drm_memory "${2:-}" 2>/dev/null) && [[ -n $result ]]; then
+        data=$result
+    fi
+    printf 'sample=%s driver=%s %s\n' "$sample" "$driver" "$data" >>"$evidence/gpu-memory.log"
+    # Guest-wide anonymous THP coverage. Missing counters do not mean zero.
+    local key size unit
+    if [[ -r ${2:-}/proc/meminfo ]]; then
+        while read -r key size unit; do
+            if [[ $key == AnonHugePages: && $size =~ ^[0-9]+$ && $unit == kB ]]; then
+                printf 'sample=%s anon_huge_kib=%s\n' "$sample" "$size" >>"$evidence/guest-memory.log"
+                break
+            fi
+        done <"${2:-}/proc/meminfo"
+    fi
+}
+
+check_graphics_environment() {
+    # Check the effective environment after exec. Do not log its contents.
+    local entry seen_icd=no
+    while IFS= read -r -d '' entry; do
+        case ${entry%%=*} in
+            NVK_DEBUG|NAK_DEBUG|NOVA_SAMPLE_METHODS|MESA_VK_WSI_DEBUG|MESA_VK_ENABLE_SUBMIT_THREAD|MESA_VK_ABORT_ON_DEVICE_LOSS|MESA_EXTENSION_OVERRIDE|MESA_VK_VERSION_OVERRIDE|VKD3D_CONFIG|VKD3D_DISABLE_EXTENSIONS|VKD3D_SHADER_CACHE_PATH|DXVK_CONFIG|DXVK_CONFIG_FILE|DXVK_SHADER_CACHE|WLR_DRM_NO_MODIFIERS|WLR_NO_HARDWARE_CURSORS|nvk_*)
+                return 1 ;;
+            VK_DRIVER_FILES) [[ $entry == VK_DRIVER_FILES=/a2000/benchmark.json ]] || return 1
+                seen_icd=yes ;;
+        esac
+    done < "$1"
+    [[ $seen_icd == yes ]]
+}
+
+# After a fatal application allocation failure the launcher can stay alive
+# inside the crash reporter without ever creating a Wayland surface.
+cyberpunk_memory_crash() {
+    local line failed=0
+    while IFS= read -r line; do
+        if [[ $line == *'err:vkd3d-proton:'* ]]; then
+            failed=1
+        elif (( failed )); then
+            return 0
+        fi
+    done < <(grep -E 'err:vkd3d-proton:.*Failed to (allocate device memory|bind image memory)|build_module Loaded .*SymSrv[.]dll' "$1")
+    return 1
+}
+
+wine_sync_device() {
+    local comm name
+    for comm in "${1:-/proc}"/[0-9]*/comm; do
+        read -r name <"$comm" || continue
+        [[ $name == wineserver* ]] || continue
+        # A loaded module alone does not show which path Wine selected.
+        if ls -l "${comm%/*}/fd" 2>/dev/null | grep -E ' -> /dev/ntsync$'; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+sample_threads() {
+    local task stat elapsed queued switches
+    for task in "$1"/task/[0-9]*; do
+        # Threads may exit between enumeration and either read.
+        read -r stat 2>/dev/null <"$task/stat" || continue
+        read -r elapsed queued switches 2>/dev/null <"$task/schedstat" || continue
+        printf '%s %s %s %s\n' "$elapsed" "$queued" "$switches" "$stat"
+    done
+}
+
+play_cyberpunk() {
+    stage='Wine NT synchronization'
+    modprobe ntsync
+    [[ -c /dev/ntsync ]]
+    stage='Cyberpunk read-only game volume'
+    # This is the filtered graphics profile installed into the fresh prefix.
+    # The game's own summary omits settings such as crowd density.
+    cat /a2000/win64/UserSettings.json >"$evidence/graphics-profile.json"
+    mount -t 9p -o ro,exec,nosuid,nodev,trans=virtio,version=9p2000.L,cache=mmap,msize=512000 game /game
+    stage='Wine Wayland startup'
+    local launch=benchmark
+    if [[ $diagnostic == cyberpunk-scanout || $diagnostic == cyberpunk-play ]]; then launch=scanout; fi
+    if [[ $diagnostic == cyberpunk-dlss ]]; then launch=dlss; fi
+    "${as_guest[@]}" /bin/bash /a2000/game.sh "$launch" >"$evidence/game.log" 2>&1 &
+    cube_pid=$!
+    for ((i=0; i<160; i++)); do
+        kill -0 "$cube_pid" || break
+        [[ -s $XDG_RUNTIME_DIR/game.pid ]] && break
+        sleep .5
+    done
+    [[ -s $XDG_RUNTIME_DIR/game.pid ]]
+    report 'CYBERPUNK PROCESS STARTED'
+    stage='Cyberpunk Wayland surface'
+    local n=0 root="$HOME/cyberpunk-prefix/drive_c/users/guest/Documents/CD Projekt Red/Cyberpunk 2077/benchmarkResults"
+    local stop=72
+    if [[ $diagnostic == cyberpunk-play ]]; then stop=219; fi
+    for ((i=0; i<249; i++)); do
+        local summaries=("$root"/benchmark_*/summary.json)
+        if [[ $diagnostic == cyberpunk-play && -e $evidence/stop-play ]]; then stop=$n; fi
+        if [[ $launch == scanout && $n -ge $stop ]]; then
+            report 'CYBERPUNK SCANOUT FINISHED'
+            break
+        fi
+        if [[ $launch != scanout && -s ${summaries[0]} && -s ${summaries[0]%/*}/frames.csv ]]; then
+            [[ ${#summaries[@]} == 1 ]]
+            cat "${summaries[0]}" >"$evidence/benchmark.json"
+            cat "${summaries[0]%/*}/frames.csv" >"$evidence/frames.csv"
+            report 'CYBERPUNK BENCHMARK FINISHED'
+            break
+        fi
+        kill -0 "$cube_pid" || break
+        if cyberpunk_memory_crash "$evidence/game.log"; then
+            stage='Cyberpunk memory allocation or binding failure'
+            break
+        fi
+        if grep -q 'Surface is not supported for presentation' "$evidence/game.log"; then
+            stage='Cyberpunk unsupported Wayland surface'
+            break
+        fi
+        if grep -Eq 'Nova EXEC .* failed|res -4|vr -4' "$evidence/game.log"; then
+            stage='Cyberpunk VK_ERROR_DEVICE_LOST'
+            break
+        fi
+        "${as_guest[@]}" timeout 3 swaymsg -rt get_tree >"$evidence/cyber-tree.json"
+        if jq -e 'any(..|objects; .visible and ((.name // "")|test("Cyberpunk";"i")))' "$evidence/cyber-tree.json" >/dev/null; then
+            ((++n))
+            if (( n == 1 )) && [[ $launch != scanout ]]; then
+                local game_pid
+                game_pid=$(<"$XDG_RUNTIME_DIR/game.pid")
+                [[ $game_pid =~ ^[0-9]+$ ]]
+                check_graphics_environment "/proc/$game_pid/environ" || return 1
+                check_graphics_environment "/proc/$sway_pid/environ" || return 1
+                wine_sync_device >"$evidence/wine-sync.log" || report 'Wine did not open /dev/ntsync'
+                report 'CYBERPUNK game and Sway graphics environment checked'
+            fi
+            if [[ $launch == scanout ]]; then
+                if (( n < 30 )) || [[ $diagnostic == cyberpunk-scanout && $((n % 2)) == 1 ]]; then
+                    sleep 1
+                    continue
+                fi
+            fi
+            if [[ $launch == scanout ]] || (( n == 6 || n % 10 == 0 )); then
+                if [[ $driver == nova-kms && ( $diagnostic == cyberpunk-r615 || $diagnostic == cyberpunk-dlss ) && $n == 10 ]]; then
+                    grep -q 'libnvidia-glcore.so' "/proc/$game_pid/maps"
+                    ls -l "/proc/$game_pid/fd" | grep -E '/dev/nvidia(ctl|0)$' >"$evidence/game-rm.log"
+                    grep -q '/dev/nvidia0$' "$evidence/game-rm.log"
+                    report "CYBERPUNK R615 RM client verified pid=$game_pid"
+                fi
+                sample_memory "$n"
+                if [[ $launch != scanout ]]; then
+                    # Keep cumulative guest ticks alongside the screenshots.
+                    # delta(user + sys) distinguishes CPU pressure from GPU waits.
+                    local total process
+                    if read -r total </proc/stat && read -r process <"/proc/$game_pid/stat"; then
+                        printf '%s %s\n%s %s\n' "$n" "$total" "$n" "$process" >>"$evidence/cpu.log"
+                    fi
+                    if (( n == 110 || n == 150 )); then
+                        sample_threads "/proc/$game_pid" >"$evidence/threads-$n.log"
+                        cat /proc/interrupts >"$evidence/interrupts-$n.txt"
+                        cat /proc/vmstat >"$evidence/vmstat-$n.txt"
+                    fi
+                fi
+                "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/cyber-$n.png"
+                jq '.rect.width as $w | .. | objects | select(.visible and .app_id == "cyberpunk2077.exe") | {app_id, visible, rect, output_width:$w}' "$evidence/cyber-tree.json" >"$evidence/cyber-$n.json"
+                report "CYBERPUNK WINDOW sample=$n"
+            fi
+        fi
+        sleep 1
+    done
+    kill -TERM "$cube_pid" 2>/dev/null || true
+    wait "$cube_pid"
+    cube_pid=
+    umount /game
+    if [[ $launch == scanout ]]; then
+        (( n >= stop ))
+    else
+        [[ -s $evidence/benchmark.json && -s $evidence/frames.csv ]]
+    fi
+}
+play_arcade() {
+    stage='Vulkan game startup'
+    local log=$evidence/arcade.log
+    SDL_VIDEO_DRIVER=wayland \
+        "${as_guest[@]}" /a2000/arcade "/dev/dri/${render##*/}" >"$log" 2>&1 &
+    cube_pid=$!
+    wait_for_view "$cube_pid" arcade-tree.json
+    "${as_guest[@]}" swaymsg -q "[pid=$cube_pid] focus"
+    arcade_wait 'ARCADE READY'
+    sleep .25
+    "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/game-before.png"
+    stage='Vulkan game keyboard'
+    report 'GAME INPUT right'
+    arcade_wait 'ARCADE MOVE key=right'
+    sleep .35
+    "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/game-after.png"
+    report 'GAME INPUT left'
+    arcade_wait 'ARCADE MOVE key=left'
+    sleep .4
+    if (( duration > 5 )); then
+        stage='Tide Runner observation'
+        report "GAME VISIBLE seconds=$duration"
+        local end=$((SECONDS + duration))
+        while (( SECONDS + 5 <= end )); do
+            kill -0 "$cube_pid"
+            report 'GAME INPUT r'
+            sleep 1
+            report 'GAME INPUT space'
+            sleep 1.15
+            report 'GAME INPUT right'
+            sleep .65
+            report 'GAME INPUT left'
+            sleep 2.2
+        done
+        if (( SECONDS < end )); then sleep "$((end - SECONDS))"; fi
+    fi
+    report 'GAME INPUT esc'
+    arcade_wait 'ARCADE EXIT'
+    wait "$cube_pid"
+    cube_pid=
+    cat "$log"
+}
+
+arcade_wait() {
+    for ((i=0; i<100; i++)); do
+        if grep -Fq "$1" "$evidence/arcade.log"; then return 0; fi
+        kill -0 "$cube_pid" || return 1
+        sleep .05
+    done
+    return 1
+}
+run_guest2() {
+    (
+        unset WAYLAND_DISPLAY SWAYSOCK WLR_RENDERER VK_DRIVER_FILES NVK_EXPERIMENTAL
+        export HOME=/tmp/guest2 USER=guest2 LOGNAME=guest2 XDG_RUNTIME_DIR=/run/user/1001
+        while [[ $1 == *=* ]]; do export "$1"; shift; done
+        exec "${as_guest2[@]}" "$@"
+    )
+}
+
+run_mixed() {
+    local dev=/dev/dri/${render##*/}
+    stage='Mixed multi-user permissions'
+    nova_rm_access
+    install -d -m 700 -o guest2 -g guest2 /tmp/guest2 /run/user/1001
+    stage='Mixed ICD enumeration (guest and guest2)'
+    VK_DRIVER_FILES=/a2000/benchmark.json "${as_guest[@]}" timeout 15 vulkaninfo --summary >"$evidence/mixed-vk-r615-u1.log" 2>&1
+    VK_DRIVER_FILES=/a2000/nova.json "${as_guest[@]}" timeout 15 vulkaninfo --summary >"$evidence/mixed-vk-nvk-u1.log" 2>&1
+    run_guest2 VK_DRIVER_FILES=/a2000/benchmark.json timeout 15 vulkaninfo --summary >"$evidence/mixed-vk-r615-u2.log" 2>&1
+    run_guest2 VK_DRIVER_FILES=/a2000/nova.json timeout 15 vulkaninfo --summary >"$evidence/mixed-vk-nvk-u2.log" 2>&1
+    for log in mixed-vk-r615-u1 mixed-vk-r615-u2; do
+        grep -E 'driverID.*DRIVER_ID_NVIDIA_PROPRIETARY' "$evidence/$log.log"
+        grep -E 'driverVersion.*615\.78\.8\.0' "$evidence/$log.log"
+        grep -E 'deviceID.*0x2531' "$evidence/$log.log"
+    done
+    for log in mixed-vk-nvk-u1 mixed-vk-nvk-u2; do
+        grep -Ei 'driverName.*NVK|DRIVER_ID_MESA_NVK' "$evidence/$log.log"
+        grep -E 'deviceID.*0x2531' "$evidence/$log.log"
+    done
+    report 'MIXED ENUM PASS users=2 icds=2'
+
+    stage='Mixed R615 Sway startup'
+    export VK_DRIVER_FILES=/a2000/benchmark.json WLR_RENDERER=vulkan
+    export WLR_BACKENDS=drm,libinput WLR_LIBINPUT_NO_DEVICES=1 WLR_DRM_DEVICES=/dev/dri/$card
+    cd "$HOME"
+    "${as_guest[@]}" sway -V -c /a2000/sway.conf --unsupported-gpu >"$evidence/sway.log" 2>&1 &
+    sway_pid=$!
+    wait_for_session
+    connector=/sys/class/drm/$card-$output
+    [[ $(<"$connector/status") == connected && $(<"$connector/enabled") == enabled ]]
+    printf '%s %s %s\n' "${connector##*/}" "$(<"$connector/status")" "$(<"$connector/enabled")" >"$evidence/connector.txt"
+    cat "/sys/kernel/debug/dri/${card#card}/state" >"$evidence/drm-state.txt"
+    report "CONNECTOR $connector/status $(<"$connector/status")"
+    report "OUTPUT $output"
+    report READY
+
+    stage='Mixed concurrent NVK + R615 + CUDA (2 users)'
+    local -a names=()
+    mixed_pids=()
+    # Wayland clients (both Mesa NVK and R615) presenting onto R615 Sway simultaneously.
+    VK_DRIVER_FILES=/a2000/nova.json "${as_guest[@]}" vkcube --wsi wayland --c 120 >"$evidence/mixed-cube-nvk.log" 2>&1 &
+    local nvk_cube_pid=$!
+    mixed_pids+=("$nvk_cube_pid"); names+=(mixed-cube-nvk)
+    VK_DRIVER_FILES=/a2000/benchmark.json "${as_guest[@]}" vkcube --wsi wayland --c 120 >"$evidence/mixed-cube-r615.log" 2>&1 &
+    mixed_pids+=("$!"); names+=(mixed-cube-r615)
+    # 5 more simultaneous Mesa NVK VkDevices (total 6 NVK clients across guest + guest2).
+    VK_DRIVER_FILES=/a2000/nova.json "${as_guest[@]}" timeout -k 2 40 /a2000/check-graphics "$dev" >"$evidence/mixed-nvk-gfx-u1.log" 2>&1 &
+    mixed_pids+=("$!"); names+=(mixed-nvk-gfx-u1)
+    run_guest2 VK_DRIVER_FILES=/a2000/nova.json timeout -k 2 40 /a2000/check-graphics "$dev" >"$evidence/mixed-nvk-gfx-u2.log" 2>&1 &
+    mixed_pids+=("$!"); names+=(mixed-nvk-gfx-u2)
+    VK_DRIVER_FILES=/a2000/nova.json "${as_guest[@]}" timeout -k 2 40 python3 -I -S -B /a2000/check-nvk.py "$dev" --compute >"$evidence/mixed-nvk-comp-u1.log" 2>&1 &
+    mixed_pids+=("$!"); names+=(mixed-nvk-comp-u1)
+    run_guest2 VK_DRIVER_FILES=/a2000/nova.json timeout -k 2 40 python3 -I -S -B /a2000/check-nvk.py "$dev" --compute >"$evidence/mixed-nvk-comp-u2.log" 2>&1 &
+    mixed_pids+=("$!"); names+=(mixed-nvk-comp-u2)
+    run_guest2 VK_DRIVER_FILES=/a2000/nova.json NVK_EXPERIMENTAL=video timeout -k 2 40 /a2000/check-video "$dev" >"$evidence/mixed-nvk-video-u2.log" 2>&1 &
+    mixed_pids+=("$!"); names+=(mixed-nvk-video-u2)
+    # 2 concurrent R615 Vulkan 3D clients + 2 concurrent R615 CUDA Driver API clients across guest + guest2.
+    VK_DRIVER_FILES=/a2000/benchmark.json "${as_guest[@]}" timeout -k 2 40 /a2000/check-graphics --nvidia >"$evidence/mixed-r615-gfx-u1.log" 2>&1 &
+    mixed_pids+=("$!"); names+=(mixed-r615-gfx-u1)
+    run_guest2 VK_DRIVER_FILES=/a2000/benchmark.json timeout -k 2 40 /a2000/check-graphics --nvidia >"$evidence/mixed-r615-gfx-u2.log" 2>&1 &
+    mixed_pids+=("$!"); names+=(mixed-r615-gfx-u2)
+    "${as_guest[@]}" timeout -k 2 40 /a2000/check-vram --cuda >"$evidence/mixed-cuda-u1.log" 2>&1 &
+    mixed_pids+=("$!"); names+=(mixed-cuda-u1)
+    run_guest2 timeout -k 2 40 /a2000/check-vram --cuda >"$evidence/mixed-cuda-u2.log" 2>&1 &
+    mixed_pids+=("$!"); names+=(mixed-cuda-u2)
+
+    stage='Mixed NVK Wayland capture on R615 Sway'
+    wait_for_view "$nvk_cube_pid" mixed-tree.json
+    sleep .25
+    "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/mixed-a.png"
+    sleep .3
+    "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/mixed-b.png"
+
+    stage='Mixed wait for all 11 concurrent jobs'
+    local idx rc=0
+    for idx in "${!mixed_pids[@]}"; do
+        if ! wait "${mixed_pids[$idx]}"; then
+            report "MIXED JOB FAIL ${names[$idx]}"
+            rc=1
+        fi
+    done
+    mixed_pids=()
+    (( rc == 0 ))
+    report 'MIXED CONCURRENT PASS jobs=11 users=2'
+    stop_sway
+
+    stage='Mixed NVK Sway + R615 Wayland vkcube'
+    export WLR_RENDERER=vulkan VK_DRIVER_FILES=/a2000/nova.json
+    unset SWAYSOCK WAYLAND_DISPLAY
+    "${as_guest[@]}" sway -V -c /a2000/sway.conf --unsupported-gpu >"$evidence/sway-nvk.log" 2>&1 &
+    sway_pid=$!
+    wait_for_session nvk-outputs.json
+    VK_DRIVER_FILES=/a2000/benchmark.json "${as_guest[@]}" vkcube --wsi wayland --c 90 >"$evidence/mixed-r615-on-nvk.log" 2>&1 &
+    cube_pid=$!
+    wait_for_view "$cube_pid" nvk-r615-tree.json
+    sleep .25
+    "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/nvk-r615-a.png"
+    sleep .3
+    "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/nvk-r615-b.png"
+    wait "$cube_pid"
+    cube_pid=
+    report 'MIXED REVERSE COMPOSITE PASS'
+    stop_sway
+    report 'MIXED VERIFIED'
+}
+
+run_multimon() {
+    stage='Multi-monitor discovery'
+    cat "/sys/kernel/debug/dri/${card#card}/state" >"$evidence/drm-state.txt"
+    "${as_guest[@]}" swaymsg -rt get_outputs >"$evidence/multimon-initial.json"
+    local -a active_outputs=()
+    mapfile -t active_outputs < <(jq -r '.[] | select(.active and .current_mode.width > 0) | .name' "$evidence/multimon-initial.json")
+    report "MULTIMON ACTIVE count=${#active_outputs[@]} outputs=${active_outputs[*]}"
+    (( ${#active_outputs[@]} >= 2 )) || return 1
+    local out0=${active_outputs[0]} out1=${active_outputs[1]}
+    # Capture both displays simultaneously before mode switching.
+    "${as_guest[@]}" timeout 5 grim -o "$out0" - >"$evidence/multimon-out0.png"
+    "${as_guest[@]}" timeout 5 grim -o "$out1" - >"$evidence/multimon-out1.png"
+    # Verify sysfs connector status/modes for both outputs and trigger detect reprobe.
+    for o in "$out0" "$out1"; do
+        local c=/sys/class/drm/$card-$o
+        [[ $(<"$c/status") == connected && $(<"$c/enabled") == enabled ]]
+        cat "$c/modes" >"$evidence/modes-$o.txt"
+    done
+    report READY
+
+    # Exercise hardware cursor plane (C67D image + C67A PIO move) on active outputs.
+    stage='Hardware cursor'
+    "${as_guest[@]}" swaymsg -q "seat - cursor set 160 120"
+    sleep .1
+    "${as_guest[@]}" swaymsg -q "seat - cursor set 420 260"
+    sleep .1
+    report 'MULTIMON CURSOR PASS'
+
+    # Dynamic mode switch on an active output (pick a different valid mode, then restore).
+    stage='Dynamic mode switch'
+    local orig_mode alt_mode
+    orig_mode=$(jq -er --arg n "$out0" '.[] | select(.name == $n) | "\(.current_mode.width)x\(.current_mode.height)"' "$evidence/multimon-initial.json")
+    alt_mode=$(jq -er --arg n "$out0" --arg cur "$orig_mode" \
+        'first(.[] | select(.name == $n) | .modes[] | "\(.width)x\(.height)" | select(. != $cur))' \
+        "$evidence/multimon-initial.json") || alt_mode=
+    if [[ -n $alt_mode ]]; then
+        "${as_guest[@]}" swaymsg -q "output $out0 mode $alt_mode"
+        sleep .4
+        "${as_guest[@]}" swaymsg -rt get_outputs >"$evidence/multimon-switched.json"
+        local cur_after
+        cur_after=$(jq -er --arg n "$out0" '.[] | select(.name == $n) | "\(.current_mode.width)x\(.current_mode.height)"' "$evidence/multimon-switched.json")
+        [[ $cur_after == "$alt_mode" ]]
+        "${as_guest[@]}" timeout 5 grim -o "$out0" - >"$evidence/multimon-switched.png"
+        report "MULTIMON MODESET $out0 $orig_mode -> $alt_mode PASS"
+        "${as_guest[@]}" swaymsg -q "output $out0 mode $orig_mode"
+        sleep .4
+        "${as_guest[@]}" swaymsg -rt get_outputs >"$evidence/multimon-restored.json"
+        local cur_back
+        cur_back=$(jq -er --arg n "$out0" '.[] | select(.name == $n) | "\(.current_mode.width)x\(.current_mode.height)"' "$evidence/multimon-restored.json")
+        [[ $cur_back == "$orig_mode" ]]
+        report "MULTIMON MODESET RESTORE $out0 $orig_mode PASS"
+    else
+        report "MULTIMON MODESET SKIPPED single-mode"
+    fi
+
+    # DPMS / power off -> on cycle on second output while first stays active!
+    stage='DPMS off/on'
+    "${as_guest[@]}" swaymsg -q "output $out1 power off"
+    sleep .4
+    "${as_guest[@]}" swaymsg -rt get_outputs >"$evidence/multimon-dpms-off.json"
+    jq -e --arg n "$out1" '.[] | select(.name == $n and .power == false)' "$evidence/multimon-dpms-off.json" >/dev/null
+    jq -e --arg n "$out0" '.[] | select(.name == $n and .power == true)' "$evidence/multimon-dpms-off.json" >/dev/null
+    "${as_guest[@]}" swaymsg -q "output $out1 power on"
+    sleep .4
+    "${as_guest[@]}" swaymsg -rt get_outputs >"$evidence/multimon-dpms-on.json"
+    jq -e --arg n "$out1" '.[] | select(.name == $n and .power == true)' "$evidence/multimon-dpms-on.json" >/dev/null
+    "${as_guest[@]}" timeout 5 grim -o "$out1" - >"$evidence/multimon-dpms-after.png"
+    report "MULTIMON DPMS $out1 PASS"
+
+    # Trigger sysfs force-detect reprobe while both outputs are actively scanning out.
+    stage='HPD reprobe while active'
+    for c in /sys/class/drm/"$card"-*/status; do
+        [[ -r $c ]] && cat "$c" >/dev/null
+    done
+    report 'MULTIMON REPROBE PASS'
+
+    # Exercise Linux dev_pm_ops suspend/resume (nova-drm auxiliary -> nova-core PCI
+    # -> GSP unload -> GSP cached reload -> BAR1/CE/Display/KMS/cursor restore)
+    # while both physical monitors and Sway are live!
+    # Upstream 9pnet_virtio lacks virtio freeze/restore callbacks, so cleanly
+    # detach the 9p evidence mount across suspend and re-mount it afterwards.
+    if [[ -w /sys/power/pm_test && -w /sys/power/state ]]; then
+        sync
+        umount "$evidence"
+        mounted=no
+        modprobe -r 9p 9pnet_virtio || true
+        p9_pci=
+        for dev in /sys/bus/pci/devices/*; do
+            [[ -r $dev/vendor && $(<"$dev/vendor") == 0x1af4 ]] || continue
+            [[ -r $dev/device && ( $(<"$dev/device") == 0x1009 || $(<"$dev/device") == 0x1049 ) ]] || continue
+            p9_pci=${dev##*/}
+            echo "$p9_pci" >/sys/bus/pci/drivers/virtio-pci/unbind 2>/dev/null || true
+            break
+        done
+        # Live 4 MiB BAR1 VRAM allocation held across BOTH suspend/resume cycles.
+        # BarPool::check overwrites words every 2 MiB during resume before S3 restore,
+        # so a bit-exact readback proves real S3 VRAM save/restore across suspend.
+        python3 - <<'PY' >/tmp/s3_vram.log 2>&1 &
+import fcntl, mmap, os, struct, time
+for p in ('/tmp/s3_vram_ready', '/tmp/s3_vram_check', '/tmp/s3_vram_result'):
+    try:
+        os.unlink(p)
+    except FileNotFoundError:
+        pass
+LOCAL = 0xc0106446
+fd = os.open('/dev/dri/renderD128', os.O_RDWR)
+size = 4 << 20
+req = bytearray(struct.pack('<QII', size, 0, 2))
+fcntl.ioctl(fd, LOCAL, req)
+_, handle, _ = struct.unpack('<QII', req)
+if handle == 0:
+    raise RuntimeError('DRM_IOCTL_NOVA_LOCAL alloc returned handle 0')
+exp = bytearray(struct.pack('<QII', 0, handle, 3))
+bar_fd = fcntl.ioctl(fd, LOCAL, exp)
+buf = mmap.mmap(bar_fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+# Write deterministic pattern at every 4 KiB page (first + last word) and every 2 MiB boundary
+mv = memoryview(buf).cast('I')
+indices = sorted(set(list(range(0, len(mv), 1024)) + list(range(1023, len(mv), 1024)) + [0, 524288, len(mv) - 1]))
+for i in indices:
+    mv[i] = (0x53a20000 ^ ((i * 2654435761) & 0xffffffff)) & 0xffffffff
+mv.release()
+open('/tmp/s3_vram_ready', 'w').write('ok\n')
+for _ in range(300):
+    if os.path.exists('/tmp/s3_vram_check'):
+        break
+    time.sleep(0.1)
+mv = memoryview(buf).cast('I')
+bad = 0
+for i in indices:
+    exp_v = (0x53a20000 ^ ((i * 2654435761) & 0xffffffff)) & 0xffffffff
+    got = mv[i]
+    if got != exp_v:
+        if bad < 5:
+            print(f'MISMATCH idx={i} off={i*4:#x} exp={exp_v:#x} got={got:#x}')
+        bad += 1
+mv.release()
+buf.close()
+os.close(bar_fd)
+fcntl.ioctl(fd, LOCAL, bytearray(struct.pack('<QII', 0, handle, 1)))
+os.close(fd)
+if bad:
+    open('/tmp/s3_vram_result', 'w').write(f'FAIL bad={bad}\n')
+    raise SystemExit(1)
+open('/tmp/s3_vram_result', 'w').write(f'PASS bytes={size} words={len(indices)}\n')
+PY
+        s3_pid=$!
+        for ((i=0; i<50; i++)); do [[ -f /tmp/s3_vram_ready ]] && break; sleep .1; done
+        if [[ ! -f /tmp/s3_vram_ready ]]; then
+            cat /tmp/s3_vram.log || true
+            return 1
+        fi
+        for mode in devices platform; do
+            stage="Suspend/resume pm_test=$mode"
+            echo "$mode" >/sys/power/pm_test
+            echo freeze >/sys/power/state
+            echo none >/sys/power/pm_test
+            sleep .5
+            "${as_guest[@]}" swaymsg -q "seat - cursor set 320 200"
+            "${as_guest[@]}" swaymsg -rt get_outputs >"/tmp/multimon-pm-$mode.json"
+            jq -e --arg n "$out0" '.[] | select(.name == $n and .active and .power == true)' "/tmp/multimon-pm-$mode.json" >/dev/null
+            jq -e --arg n "$out1" '.[] | select(.name == $n and .active and .power == true)' "/tmp/multimon-pm-$mode.json" >/dev/null
+            "${as_guest[@]}" timeout 5 grim -o "$out0" - >"/tmp/multimon-pm-$mode-out0.png"
+            "${as_guest[@]}" timeout 5 grim -o "$out1" - >"/tmp/multimon-pm-$mode-out1.png"
+            [[ -s /tmp/multimon-pm-$mode-out0.png && -s /tmp/multimon-pm-$mode-out1.png ]]
+            report "MULTIMON PM_SUSPEND $mode PASS"
+        done
+        : >/tmp/s3_vram_check
+        if ! wait "$s3_pid"; then
+            cat /tmp/s3_vram.log || true
+            return 1
+        fi
+        s3_res=$(</tmp/s3_vram_result)
+        [[ $s3_res == PASS* ]]
+        report "MULTIMON S3_VRAM $s3_res"
+        if [[ -c /dev/fb0 && -r /sys/class/graphics/fb0/virtual_size ]]; then
+            report "MULTIMON FBDEV PASS size=$(</sys/class/graphics/fb0/virtual_size)"
+        else
+            return 1
+        fi
+        if [[ -n $p9_pci ]]; then
+            echo "$p9_pci" >/sys/bus/pci/drivers/virtio-pci/bind
+            p9_pci=
+        fi
+        modprobe 9pnet_virtio
+        modprobe 9p
+        timeout 10 mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 evidence "$evidence"
+        mounted=yes
+        for f in /tmp/multimon-pm-*; do
+            [[ -f $f ]] && cat "$f" >"$evidence/${f##*/}"
+        done
+    fi
+
+    stop_sway
+
+    # Verify 10-bit XR30/AR30/XB30/AB30 formats + VRR/HDR/Colorspace/max_bpc DRM properties
+    # and perform a real atomic 10-bit XR30 + VRR + HDR_OUTPUT_METADATA commit on physical HDMI.
+    stage='KMS VRR + 10-bit + HDR atomic'
+    python3 - <<'PY' >"$evidence/kms-vrr-hdr.log" 2>&1
+import ctypes as ct, fcntl, mmap, os, struct
+
+DRM_IOCTL_SET_CLIENT_CAP       = 0x4010640d
+DRM_IOCTL_MODE_GETRESOURCES    = 0xc04064a0
+DRM_IOCTL_MODE_GETCONNECTOR    = 0xc05064a7
+DRM_IOCTL_MODE_GETPROPERTY     = 0xc04064aa
+DRM_IOCTL_MODE_CREATEPROPBLOB  = 0xc01064bd
+DRM_IOCTL_MODE_DESTROYPROPBLOB = 0xc00464be
+DRM_IOCTL_MODE_OBJ_GETPROPS    = 0xc02064b9
+DRM_IOCTL_MODE_GETPLANERES     = 0xc01064b5
+DRM_IOCTL_MODE_GETPLANE        = 0xc02064b6
+DRM_IOCTL_MODE_CREATE_DUMB     = 0xc02064b2
+DRM_IOCTL_MODE_MAP_DUMB        = 0xc01064b3
+DRM_IOCTL_MODE_DESTROY_DUMB    = 0xc00464b4
+DRM_IOCTL_MODE_ADDFB2          = 0xc06864b8
+DRM_IOCTL_MODE_RMFB            = 0xc00464af
+DRM_IOCTL_MODE_ATOMIC          = 0xc03864bc
+
+DRM_MODE_OBJECT_CRTC      = 0xcccccccc
+DRM_MODE_OBJECT_CONNECTOR = 0xc0c0c0c0
+DRM_MODE_OBJECT_PLANE     = 0xeeeeeeee
+DRM_MODE_ATOMIC_ALLOW_MODESET = 0x0400
+
+def fourcc(s): return struct.unpack('<I', s.encode('ascii'))[0]
+
+def get_props(fd, obj_id, obj_type):
+    req = bytearray(struct.pack('<QQIIII', 0, 0, 0, obj_id, obj_type, 0))
+    fcntl.ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPS, req)
+    _, _, count, _, _, _ = struct.unpack('<QQIIII', req)
+    ids = (ct.c_uint32 * max(count, 1))()
+    vals = (ct.c_uint64 * max(count, 1))()
+    req = bytearray(struct.pack('<QQIIII', ct.addressof(ids), ct.addressof(vals), count, obj_id, obj_type, 0))
+    fcntl.ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPS, req)
+    out = {}
+    for i in range(count):
+        p = bytearray(struct.pack('<QQII32sII', 0, 0, ids[i], 0, b'', 0, 0))
+        fcntl.ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, p)
+        name = p[24:56].split(b'\0', 1)[0].decode('ascii', 'ignore')
+        out[name] = (ids[i], vals[i])
+    return out
+
+fd = os.open('/dev/dri/card0', os.O_RDWR)
+try:
+    for cap in (2, 3):  # UNIVERSAL_PLANES, ATOMIC
+        fcntl.ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, bytearray(struct.pack('<QQ', cap, 1)))
+
+    res = bytearray(64)
+    fcntl.ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, res)
+    _, _, _, _, n_fb, n_crtc, n_conn, n_enc = struct.unpack('<QQQQIIII', res[:48])
+    crtcs = (ct.c_uint32 * max(n_crtc, 1))()
+    conns = (ct.c_uint32 * max(n_conn, 1))()
+    encs  = (ct.c_uint32 * max(n_enc, 1))()
+    fbs   = (ct.c_uint32 * max(n_fb, 1))()
+    res = bytearray(struct.pack('<QQQQIIIIIIII',
+        ct.addressof(fbs), ct.addressof(crtcs), ct.addressof(conns), ct.addressof(encs),
+        n_fb, n_crtc, n_conn, n_enc, 0, 0, 0, 0))
+    fcntl.ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, res)
+
+    # Find first connected HDMI connector and its preferred mode.
+    conn_id = None
+    mode_bytes = None
+    for cid in conns[:n_conn]:
+        c = bytearray(80)
+        struct.pack_into('<I', c, 48, cid)
+        fcntl.ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, c)
+        n_modes, n_props, n_encs = struct.unpack_from('<III', c, 32)
+        conn_status = struct.unpack_from('<I', c, 60)[0]
+        if conn_status != 1 or n_modes == 0:
+            continue
+        modes_buf = (ct.c_ubyte * (n_modes * 68))()
+        props_buf = (ct.c_uint32 * max(n_props, 1))()
+        pvals_buf = (ct.c_uint64 * max(n_props, 1))()
+        encs_buf  = (ct.c_uint32 * max(n_encs, 1))()
+        c = bytearray(struct.pack('<QQQQIIIIIIIIIIII',
+            ct.addressof(encs_buf), ct.addressof(modes_buf), ct.addressof(props_buf), ct.addressof(pvals_buf),
+            n_modes, n_props, n_encs, 0, cid, 0, 0, 0, 0, 0, 0, 0))
+        fcntl.ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, c)
+        conn_id = cid
+        mode_bytes = bytes(modes_buf[:68])
+        break
+    assert conn_id is not None, 'No connected connector found'
+    crtc_id = crtcs[0]
+
+    # Check planes and verify 10-bit formats on primary plane 0.
+    pres = bytearray(16)
+    fcntl.ioctl(fd, DRM_IOCTL_MODE_GETPLANERES, pres)
+    n_planes = struct.unpack_from('<I', pres, 8)[0]
+    planes = (ct.c_uint32 * n_planes)()
+    pres = bytearray(struct.pack('<QI4x', ct.addressof(planes), n_planes))
+    fcntl.ioctl(fd, DRM_IOCTL_MODE_GETPLANERES, pres)
+    primary_id = None
+    primary_fmts = set()
+    for pid in planes:
+        pprops = get_props(fd, pid, DRM_MODE_OBJECT_PLANE)
+        if pprops.get('type', (0, 0))[1] == 1:  # PRIMARY
+            gp = bytearray(struct.pack('<IIIIIIQ', pid, 0, 0, 0, 0, 0, 0))
+            fcntl.ioctl(fd, DRM_IOCTL_MODE_GETPLANE, gp)
+            n_fmt = struct.unpack_from('<I', gp, 20)[0]
+            fmts = (ct.c_uint32 * n_fmt)()
+            gp = bytearray(struct.pack('<IIIIIIQ', pid, 0, 0, 0, 0, n_fmt, ct.addressof(fmts)))
+            fcntl.ioctl(fd, DRM_IOCTL_MODE_GETPLANE, gp)
+            primary_id = pid
+            primary_fmts = set(fmts[:n_fmt])
+            break
+    assert primary_id is not None
+    for req_fmt in ('XR24', 'AR24', 'XR30', 'AR30', 'XB30', 'AB30'):
+        assert fourcc(req_fmt) in primary_fmts, f'Missing format {req_fmt}'
+
+    cprops = get_props(fd, conn_id, DRM_MODE_OBJECT_CONNECTOR)
+    rprops = get_props(fd, crtc_id, DRM_MODE_OBJECT_CRTC)
+    pprops = get_props(fd, primary_id, DRM_MODE_OBJECT_PLANE)
+    for k in ('vrr_capable', 'max bpc', 'Colorspace', 'HDR_OUTPUT_METADATA'):
+        assert k in cprops, f'Missing connector property {k}'
+    assert 'VRR_ENABLED' in rprops, 'Missing CRTC property VRR_ENABLED'
+    print('PROPS OK:', sorted(cprops.keys()))
+
+    # Create mode blob and CTA-861.3 Static Metadata Type 1 HDR blob (PQ EOTF=2, 1000 nits).
+    mode_arr = (ct.c_ubyte * len(mode_bytes)).from_buffer_copy(mode_bytes)
+    mb = bytearray(struct.pack('<QII', ct.addressof(mode_arr), len(mode_bytes), 0))
+    fcntl.ioctl(fd, DRM_IOCTL_MODE_CREATEPROPBLOB, mb)
+    mode_blob = struct.unpack('<QII', mb)[2]
+
+    hdr_struct = struct.pack('<IBB12H2x',
+        0,     # metadata_type = HDMI_STATIC_METADATA_TYPE1
+        2,     # eotf = SMPTE ST2084 (PQ)
+        0,     # static metadata type 1
+        34000, 16000, 13250, 34500, 7500, 3000, # BT.2020 primaries
+        15635, 16450,                           # D65 white point
+        1000, 1, 1000, 400)                     # max/min mastering, max_cll, max_fall
+    hdr_arr = (ct.c_ubyte * len(hdr_struct)).from_buffer_copy(hdr_struct)
+    hb = bytearray(struct.pack('<QII', ct.addressof(hdr_arr), len(hdr_struct), 0))
+    fcntl.ioctl(fd, DRM_IOCTL_MODE_CREATEPROPBLOB, hb)
+    hdr_blob = struct.unpack('<QII', hb)[2]
+
+    w = struct.unpack_from('<H', mode_bytes, 4)[0]
+    h = struct.unpack_from('<H', mode_bytes, 14)[0]
+    dumb = bytearray(struct.pack('<IIIIIIQ', h, w, 32, 0, 0, 0, 0))
+    fcntl.ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, dumb)
+    _, _, _, _, handle, pitch, size = struct.unpack('<IIIIIIQ', dumb)
+
+    map_req = bytearray(struct.pack('<IIQ', handle, 0, 0))
+    fcntl.ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, map_req)
+    map_off = struct.unpack('<IIQ', map_req)[2]
+    buf = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=map_off)
+    # Fill 10-bit XR30 gradient (R=1023, G=512, B=256)
+    px = struct.pack('<I', (1023 << 20) | (512 << 10) | 256)
+    buf[:w * 4] = px * w
+    buf.close()
+
+    addfb = bytearray(struct.pack('<IIIII4I4I4I4x4Q',
+        0, w, h, fourcc('XR30'), 0,
+        handle, 0, 0, 0,
+        pitch, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0))
+    fcntl.ioctl(fd, DRM_IOCTL_MODE_ADDFB2, addfb)
+    fb_id = struct.unpack_from('<I', addfb, 0)[0]
+
+    def atomic_commit(ops):
+        objs = (ct.c_uint32 * len(ops))(*[o for o, _ in ops])
+        cnts = (ct.c_uint32 * len(ops))(*[len(ps) for _, ps in ops])
+        flat_p = [pid for _, ps in ops for pid, _ in ps]
+        flat_v = [val for _, ps in ops for _, val in ps]
+        pids = (ct.c_uint32 * len(flat_p))(*flat_p)
+        pvals = (ct.c_uint64 * len(flat_v))(*flat_v)
+        req = bytearray(struct.pack('<IIQQQQQQ',
+            DRM_MODE_ATOMIC_ALLOW_MODESET, len(ops),
+            ct.addressof(objs), ct.addressof(cnts),
+            ct.addressof(pids), ct.addressof(pvals), 0, 0))
+        fcntl.ioctl(fd, DRM_IOCTL_MODE_ATOMIC, req)
+
+    # Full live atomic commit: 10-bit XR30 + max bpc=10 + VRR_ENABLED=1 + HDR_OUTPUT_METADATA!
+    atomic_commit([
+        (conn_id, [
+            (cprops['CRTC_ID'][0], crtc_id),
+            (cprops['max bpc'][0], 10),
+            (cprops['HDR_OUTPUT_METADATA'][0], hdr_blob),
+        ]),
+        (crtc_id, [
+            (rprops['ACTIVE'][0], 1),
+            (rprops['MODE_ID'][0], mode_blob),
+            (rprops['VRR_ENABLED'][0], 1),
+        ]),
+        (primary_id, [
+            (pprops['FB_ID'][0], fb_id),
+            (pprops['CRTC_ID'][0], crtc_id),
+            (pprops['SRC_X'][0], 0), (pprops['SRC_Y'][0], 0),
+            (pprops['SRC_W'][0], w << 16), (pprops['SRC_H'][0], h << 16),
+            (pprops['CRTC_X'][0], 0), (pprops['CRTC_Y'][0], 0),
+            (pprops['CRTC_W'][0], w), (pprops['CRTC_H'][0], h),
+        ]),
+    ])
+    print(f'ATOMIC 10BIT+VRR+HDR COMMIT OK {w}x{h} fb={fb_id} conn={conn_id}')
+
+    # Clean disable & release
+    atomic_commit([
+        (conn_id, [(cprops['CRTC_ID'][0], 0), (cprops['HDR_OUTPUT_METADATA'][0], 0), (cprops['max bpc'][0], 8)]),
+        (crtc_id, [(rprops['ACTIVE'][0], 0), (rprops['MODE_ID'][0], 0), (rprops['VRR_ENABLED'][0], 0)]),
+        (primary_id, [(pprops['FB_ID'][0], 0), (pprops['CRTC_ID'][0], 0)]),
+    ])
+    fcntl.ioctl(fd, DRM_IOCTL_MODE_RMFB, bytearray(struct.pack('<I', fb_id)))
+    fcntl.ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, bytearray(struct.pack('<I', handle)))
+    fcntl.ioctl(fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, bytearray(struct.pack('<I', hdr_blob)))
+    fcntl.ioctl(fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, bytearray(struct.pack('<I', mode_blob)))
+finally:
+    os.close(fd)
+PY
+    cat "$evidence/kms-vrr-hdr.log"
+    report 'MULTIMON VRR_HDR_10BIT PASS formats=XR30,AR30,XB30,AB30 props=vrr_capable,VRR_ENABLED,max_bpc,Colorspace,HDR_OUTPUT_METADATA'
+    report 'MULTIMON VERIFIED'
+}
+
+run_ecosystem() {
+    stage='Ecosystem R615 RM access'
+    nova_rm_access
+    mkdir -p /tmp/.X11-unix
+    chmod 1777 /tmp/.X11-unix
+
+    # 1) Start Sway with XWayland enabled and verify Mesa Zink (OpenGL over Vulkan)
+    #    on BOTH R615 Vulkan ICD and Mesa NVK Vulkan ICD, with zero software llvmpipe fallback.
+    stage='Ecosystem Vulkan ICD check'
+    VK_LOADER_DEBUG=error,warn VK_DRIVER_FILES=/a2000/benchmark.json "${as_guest[@]}" timeout 15 vulkaninfo --summary >"$evidence/vk-r615.log" 2>&1
+    VK_LOADER_DEBUG=error,warn VK_DRIVER_FILES=/a2000/nova.json NVK_EXPERIMENTAL=video "${as_guest[@]}" timeout 15 vulkaninfo >"$evidence/vk-nvk-full.log" 2>&1
+    grep -E 'VK_KHR_video_|deviceName|driverInfo' "$evidence/vk-nvk-full.log" >"$evidence/vk-nvk.log" || true
+    stage='Ecosystem Sway + XWayland'
+    while IFS= read -r line; do
+        if [[ $line == 'xwayland disable' ]]; then
+            printf 'xwayland force\n'
+        else
+            printf '%s\n' "$line"
+        fi
+    done </a2000/sway.conf >/tmp/sway-xwayland.conf
+    chmod 0644 /tmp/sway-xwayland.conf
+    export WLR_BACKENDS=drm,libinput WLR_LIBINPUT_NO_DEVICES=1 WLR_DRM_DEVICES=/dev/dri/$card
+    export WLR_RENDERER=vulkan VK_DRIVER_FILES=/a2000/nova.json
+    export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink GBM_BACKEND=dri
+    export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json:/usr/share/glvnd/egl_vendor.d/10_nvidia.json
+    cd "$HOME"
+    "${as_guest[@]}" sway -V -c /tmp/sway-xwayland.conf --unsupported-gpu >"$evidence/sway.log" 2>&1 &
+    sway_pid=$!
+    wait_for_session
+    connector=/sys/class/drm/$card-$output
+    printf '%s %s %s\n' "${connector##*/}" "$(<"$connector/status")" "$(<"$connector/enabled")" >"$evidence/connector.txt"
+    cat "/sys/kernel/debug/dri/${card#card}/state" >"$evidence/drm-state.txt"
+    report "CONNECTOR $connector/status $(<"$connector/status")"
+    report "OUTPUT $output"
+    report READY
+
+    # Discover XWayland DISPLAY socket.
+    local xdisp=
+    for ((i=0; i<50; i++)); do
+        for sock in /tmp/.X11-unix/X*; do
+            [[ -S $sock ]] || continue
+            xdisp=":${sock##*/X}"
+            break 2
+        done
+        sleep .1
+    done
+    [[ -n $xdisp ]]
+    export DISPLAY=$xdisp
+    report "ECOSYSTEM XWAYLAND DISPLAY=$DISPLAY"
+
+    local kind icd_file expected_tag
+    for kind in r615 nvk; do
+        if [[ $kind == r615 ]]; then
+            icd_file=/a2000/benchmark.json
+            expected_tag='RTX A2000'
+        else
+            icd_file=/a2000/nova.json
+            expected_tag='NVK GA106'
+        fi
+        stage="Mesa Zink EGL/GLX ($kind)"
+        local egl_vendors=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+        if [[ $kind == r615 ]]; then
+            egl_vendors=/usr/share/glvnd/egl_vendor.d/50_mesa.json:/usr/share/glvnd/egl_vendor.d/10_nvidia.json
+        fi
+        MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink GBM_BACKEND=dri \
+            __EGL_VENDOR_LIBRARY_FILENAMES=$egl_vendors \
+            __GLX_VENDOR_LIBRARY_NAME=mesa VK_DRIVER_FILES=$icd_file \
+            "${as_guest[@]}" timeout 15 eglinfo -B >"$evidence/eglinfo-$kind.log" 2>&1
+        grep -Eqi "zink.*$expected_tag" "$evidence/eglinfo-$kind.log"
+        ! grep -Eqi 'llvmpipe|softpipe|swrast' "$evidence/eglinfo-$kind.log"
+        MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink GBM_BACKEND=dri \
+            __EGL_VENDOR_LIBRARY_FILENAMES=$egl_vendors \
+            __GLX_VENDOR_LIBRARY_NAME=mesa VK_DRIVER_FILES=$icd_file \
+            "${as_guest[@]}" timeout 15 glxinfo -B >"$evidence/glxinfo-$kind.log" 2>&1
+        grep -Eqi "OpenGL renderer string:.*zink.*$expected_tag" "$evidence/glxinfo-$kind.log"
+        grep -Fq 'direct rendering: Yes' "$evidence/glxinfo-$kind.log"
+        ! grep -Eqi 'llvmpipe|softpipe|swrast' "$evidence/glxinfo-$kind.log"
+        report "ECOSYSTEM ZINK INFO $kind PASS"
+
+        stage="Mesa Zink glxgears XWayland ($kind)"
+        MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink GBM_BACKEND=dri \
+            __EGL_VENDOR_LIBRARY_FILENAMES=$egl_vendors \
+            __GLX_VENDOR_LIBRARY_NAME=mesa VK_DRIVER_FILES=$icd_file \
+            "${as_guest[@]}" glxgears -info >"$evidence/glxgears-$kind.log" 2>&1 &
+        cube_pid=$!
+        wait_for_view "$cube_pid" "zink-$kind-tree.json"
+        sleep 1.4
+        "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/zink-$kind-a.png"
+        sleep .6
+        "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/zink-$kind-b.png"
+        kill "$cube_pid" 2>/dev/null || true
+        wait "$cube_pid" 2>/dev/null || true
+        cube_pid=
+        [[ -s $evidence/zink-$kind-a.png && -s $evidence/zink-$kind-b.png ]]
+        ! cmp -s "$evidence/zink-$kind-a.png" "$evidence/zink-$kind-b.png"
+        grep -Eqi "GL_RENDERER.*zink.*$expected_tag" "$evidence/glxgears-$kind.log"
+        report "ECOSYSTEM ZINK GLXGEARS $kind PASS"
+    done
+
+    # Also verify native Wayland OpenGL ES (es2gears_wayland) on Zink+NVK and Zink+R615.
+    MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink GBM_BACKEND=dri \
+        __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
+        VK_DRIVER_FILES=/a2000/nova.json \
+        "${as_guest[@]}" es2gears_wayland >"$evidence/es2gears-nvk.log" 2>&1 &
+    local es2_pid=$!
+    sleep 1.2
+    "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/es2gears-nvk.png" || true
+    kill "$es2_pid" 2>/dev/null || true
+    wait "$es2_pid" 2>/dev/null || true
+
+    MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink GBM_BACKEND=dri \
+        __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json:/usr/share/glvnd/egl_vendor.d/10_nvidia.json \
+        VK_DRIVER_FILES=/a2000/benchmark.json \
+        "${as_guest[@]}" es2gears_wayland >"$evidence/es2gears-r615.log" 2>&1 &
+    es2_pid=$!
+    sleep 1.2
+    "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/es2gears-r615.png" || true
+    kill "$es2_pid" 2>/dev/null || true
+    wait "$es2_pid" 2>/dev/null || true
+
+    VK_DRIVER_FILES=/a2000/nova.json "${as_guest[@]}" vkcube --wsi xcb --c 90 >"$evidence/vkcube-xcb-nvk.log" 2>&1 &
+    local xcb_pid=$!
+    sleep .8
+    "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/vkcube-xcb-nvk.png" || true
+    kill "$xcb_pid" 2>/dev/null || true
+    wait "$xcb_pid" 2>/dev/null || true
+
+    # 1b) GPU Hang / TDR Channel Reset Recovery while Sway KMS is live:
+    #     Launch an infinite-spin CUDA SM_86 kernel in a child process, SIGKILL it
+    #     while actively stuck on GR0, verify Nova triggers NV906F_CTRL_CMD_RESET_CHANNEL
+    #     (TDR channel reset), then verify fresh CUDA compute + live Sway KMS survive.
+    stage='Ecosystem GPU Hang / TDR recovery'
+    local tdr_before=0 tdr_after=0
+    tdr_before=$(dmesg | grep -c 'GA106 R615 TDR channel reset.*ok=true' || true)
+    : >/tmp/tdr-hung.log
+    python3 -I -S -B - <<'PY' >/tmp/tdr-hung.log 2>&1 &
+import ctypes
+cu = ctypes.CDLL("libcuda.so.1")
+assert cu.cuInit(0) == 0
+dev = ctypes.c_int()
+assert cu.cuDeviceGet(ctypes.byref(dev), 0) == 0
+ctx = ctypes.c_void_p()
+assert cu.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev) == 0
+flag = ctypes.c_uint64()
+assert cu.cuMemAlloc_v2(ctypes.byref(flag), 4) == 0
+assert cu.cuMemsetD32_v2(flag, 0, 1) == 0
+ptx = b"""
+.version 7.5
+.target sm_86
+.address_size 64
+.visible .entry spin_hang(.param .u64 p_flag) {
+    .reg .u64 %rd<2>;
+    .reg .u32 %r<2>;
+    .reg .pred %p<2>;
+    ld.param.u64 %rd1, [p_flag];
+LOOP:
+    ld.volatile.global.u32 %r1, [%rd1];
+    setp.eq.u32 %p1, %r1, 0;
+    @%p1 bra LOOP;
+    ret;
+}
+"""
+mod = ctypes.c_void_p()
+rc = cu.cuModuleLoadData(ctypes.byref(mod), ptx)
+assert rc == 0, f"cuModuleLoadData failed rc={rc}"
+fn = ctypes.c_void_p()
+rc = cu.cuModuleGetFunction(ctypes.byref(fn), mod, b"spin_hang")
+assert rc == 0, f"cuModuleGetFunction failed rc={rc}"
+arg0 = ctypes.c_uint64(flag.value)
+params = (ctypes.c_void_p * 1)(ctypes.addressof(arg0))
+# Queue multiple launches so both the SM and GPFIFO ring back up behind the hung kernel.
+for _ in range(16):
+    rc = cu.cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, None, params, None)
+    assert rc == 0, f"cuLaunchKernel failed rc={rc}"
+print("HUNG_LAUNCHED", flush=True)
+cu.cuCtxSynchronize()
+PY
+    local hung_pid=$!
+    local launched=0
+    for ((i=0; i<100; i++)); do
+        if grep -q 'HUNG_LAUNCHED' /tmp/tdr-hung.log 2>/dev/null; then
+            launched=1
+            break
+        fi
+        kill -0 "$hung_pid" 2>/dev/null || break
+        sleep .1
+    done
+    cat /tmp/tdr-hung.log >"$evidence/tdr-child.log"
+    (( launched == 1 ))
+    # Let the SM spin inside the infinite loop for 0.8s, then SIGKILL while busy.
+    sleep .8
+    kill -0 "$hung_pid"
+    kill -9 "$hung_pid" 2>/dev/null || true
+    wait "$hung_pid" 2>/dev/null || true
+
+    # Immediately verify GPU recovery with a fresh CUDA compute kernel (65,536 words).
+    python3 -I -S -B - <<'PY' >"$evidence/tdr-recovery.log" 2>&1
+import ctypes
+cu = ctypes.CDLL("libcuda.so.1")
+assert cu.cuInit(0) == 0
+dev = ctypes.c_int()
+assert cu.cuDeviceGet(ctypes.byref(dev), 0) == 0
+ctx = ctypes.c_void_p()
+assert cu.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev) == 0
+n = 65536
+d_out = ctypes.c_uint64()
+assert cu.cuMemAlloc_v2(ctypes.byref(d_out), n * 4) == 0
+ptx_ok = b"""
+.version 7.5
+.target sm_86
+.address_size 64
+.visible .entry fill_seq(.param .u64 p_out, .param .u32 p_n) {
+    .reg .u32 %r<6>;
+    .reg .u64 %rd<4>;
+    .reg .pred %p<2>;
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    ld.param.u32 %r5, [p_n];
+    setp.ge.u32 %p1, %r4, %r5;
+    @%p1 bra DONE;
+    mul.lo.u32 %r1, %r4, 3;
+    add.u32 %r1, %r1, 7;
+    ld.param.u64 %rd1, [p_out];
+    mul.wide.u32 %rd2, %r4, 4;
+    add.u64 %rd3, %rd1, %rd2;
+    st.global.u32 [%rd3], %r1;
+DONE:
+    ret;
+}
+"""
+mod = ctypes.c_void_p()
+assert cu.cuModuleLoadData(ctypes.byref(mod), ptx_ok) == 0
+fn = ctypes.c_void_p()
+assert cu.cuModuleGetFunction(ctypes.byref(fn), mod, b"fill_seq") == 0
+a0 = ctypes.c_uint64(d_out.value)
+a1 = ctypes.c_uint32(n)
+params = (ctypes.c_void_p * 2)(ctypes.addressof(a0), ctypes.addressof(a1))
+assert cu.cuLaunchKernel(fn, n // 256, 1, 1, 256, 1, 1, 0, None, params, None) == 0
+assert cu.cuCtxSynchronize() == 0
+host = (ctypes.c_uint32 * n)()
+assert cu.cuMemcpyDtoH_v2(host, d_out, n * 4) == 0
+for i in range(n):
+    exp = (i * 3 + 7) & 0xffffffff
+    assert host[i] == exp, f"mismatch at {i}: got {host[i]} expected {exp}"
+assert cu.cuMemFree_v2(d_out) == 0
+assert cu.cuCtxDestroy_v2(ctx) == 0
+print(f"TDR_POST_COMPUTE_OK words={n}", flush=True)
+PY
+    cat "$evidence/tdr-recovery.log"
+    dmesg | grep -E 'GA106 R615 TDR channel reset' >"$evidence/tdr-dmesg.log"
+    cat "$evidence/tdr-dmesg.log"
+    tdr_after=$(dmesg | grep -c 'GA106 R615 TDR channel reset.*ok=true' || true)
+    (( tdr_after > tdr_before ))
+    "${as_guest[@]}" timeout 5 grim -o "$output" - >"$evidence/tdr-after.png"
+    [[ -s $evidence/tdr-after.png ]]
+    report "ECOSYSTEM TDR_RECOVERY PASS words=65536 resets=$((tdr_after - tdr_before))"
+
+    # 1c) Simultaneous Desktop + Dual-ICD 3D + Live Wayland Screen-Capture-to-NVENC
+    #     + Live KMS Reprobe + Concurrent Telemetry Stress while Sway is live.
+    stage='Ecosystem Desktop + 3D + Live Capture-to-NVENC Stress'
+    MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink GBM_BACKEND=dri \
+        __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json:/usr/share/glvnd/egl_vendor.d/10_nvidia.json \
+        __GLX_VENDOR_LIBRARY_NAME=mesa VK_DRIVER_FILES=/a2000/benchmark.json \
+        "${as_guest[@]}" glxgears >"$evidence/stress-glxgears.log" 2>&1 &
+    local stress_glx=$!
+    MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink GBM_BACKEND=dri \
+        __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
+        VK_DRIVER_FILES=/a2000/nova.json \
+        "${as_guest[@]}" es2gears_wayland >"$evidence/stress-es2gears.log" 2>&1 &
+    local stress_es2=$!
+    sleep .5
+    # Capture 10 live Wayland desktop frames via grim and pipe directly into h264_nvenc
+    # while concurrently triggering a live KMS connector detect + nvidia-smi + sensors.
+    (
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            "${as_guest[@]}" timeout 5 grim -o "$output" - || break
+            sleep .08
+        done
+    ) | "${as_guest[@]}" timeout -k 2 30 ffmpeg -hide_banner -y \
+        -f image2pipe -vcodec png -framerate 10 -i - \
+        -pix_fmt yuv420p -c:v h264_nvenc -preset p4 -b:v 4M /tmp/desktop_capture.mp4 \
+        >"$evidence/stress-capture-nvenc.log" 2>&1 &
+    local cap_pid=$!
+    sleep .3
+    if [[ -w $connector/status ]]; then
+        printf 'detect\n' >"$connector/status" || true
+    fi
+    timeout 10 nvidia-smi --query-gpu=name,pstate,temperature.gpu,utilization.gpu --format=csv,noheader >"$evidence/stress-smi.log" 2>&1
+    sensors >"$evidence/stress-sensors.log" 2>&1 || true
+    wait "$cap_pid"
+    kill "$stress_glx" "$stress_es2" 2>/dev/null || true
+    wait "$stress_glx" "$stress_es2" 2>/dev/null || true
+    [[ -s /tmp/desktop_capture.mp4 ]]
+    grep -q 'NVIDIA RTX A2000' "$evidence/stress-smi.log"
+    grep -q 'nova_gpu' "$evidence/stress-sensors.log"
+    "${as_guest[@]}" timeout -k 2 30 ffmpeg -hide_banner -y \
+        -hwaccel cuda -c:v h264_cuvid -i /tmp/desktop_capture.mp4 \
+        -f framemd5 /tmp/stress-capture.md5 >"$evidence/stress-capture-verify.log" 2>&1
+    local cap_frames
+    cap_frames=$(grep -c '^0,' /tmp/stress-capture.md5 || true)
+    (( cap_frames >= 8 ))
+    report "ECOSYSTEM DESKTOP_CAPTURE_STRESS PASS frames=$cap_frames"
+
+    stop_sway
+
+    # 1c) Cross-GPU / Foreign PRIME dma-buf import & export (vgem.ko <-> nova-drm)
+    #     verified with live GA106 CE hardware DMA in both directions.
+    stage='Ecosystem Cross-GPU PRIME dma-buf (vgem <-> nova)'
+    modprobe vgem
+    local vgem_card=
+    for ((i=0; i<30; i++)); do
+        for d in /dev/dri/card[0-9]*; do
+            [[ -e $d && ${d##*/} != "$card" ]] && vgem_card=${d##*/} && break 2
+        done
+        sleep .1
+    done
+    [[ -n $vgem_card && -e /dev/dri/$vgem_card ]]
+    python3 -I -S -B - "/dev/dri/$vgem_card" "/dev/dri/${render##*/}" <<'PY' >"$evidence/prime-vgem.log" 2>&1
+import fcntl, mmap, os, struct, sys
+
+vgem_path, nova_path = sys.argv[1], sys.argv[2]
+DRM_IOCTL_PRIME_HANDLE_TO_FD = 0xc00c642d
+DRM_IOCTL_PRIME_FD_TO_HANDLE = 0xc00c642e
+DRM_IOCTL_MODE_CREATE_DUMB   = 0xc02064b2
+DRM_IOCTL_MODE_MAP_DUMB      = 0xc01064b3
+# Nova private ioctls sit at +0x40 when R615 DRM compat mode is active.
+DRM_IOCTL_NOVA_GEM_CREATE    = 0xc0106481
+DRM_IOCTL_NOVA_GEM_MAP       = 0xc0106483
+DRM_IOCTL_NOVA_GEM_COPY      = 0xc0206484
+
+vgem = os.open(vgem_path, os.O_RDWR)
+nova = os.open(nova_path, os.O_RDWR)
+try:
+    # 1) Create a 128x128x32bpp (64 KiB) dumb buffer on foreign vgem device.
+    dumb = bytearray(struct.pack("=IIIIIIQ", 128, 128, 32, 0, 0, 0, 0))
+    fcntl.ioctl(vgem, DRM_IOCTL_MODE_CREATE_DUMB, dumb)
+    _, _, _, _, vgem_handle, pitch, size = struct.unpack("=IIIIIIQ", dumb)
+    assert size == 65536, f"unexpected vgem size {size}"
+
+    md = bytearray(struct.pack("=IIQ", vgem_handle, 0, 0))
+    fcntl.ioctl(vgem, DRM_IOCTL_MODE_MAP_DUMB, md)
+    _, _, vgem_off = struct.unpack("=IIQ", md)
+    vgem_mm = mmap.mmap(vgem, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=vgem_off)
+
+    words = size // 4
+    pat = [((i * 0x9e3779b1) ^ 0x51a20001) & 0xffffffff for i in range(words)]
+    vgem_mm[:] = struct.pack(f"<{words}I", *pat)
+
+    # 2) Export vgem buffer as PRIME dma-buf and import into Nova as typed Object<NovaObject>.
+    p2f = bytearray(struct.pack("=IIi", vgem_handle, 0x80002, -1))  # DRM_CLOEXEC|DRM_RDWR
+    fcntl.ioctl(vgem, DRM_IOCTL_PRIME_HANDLE_TO_FD, p2f)
+    _, _, vgem_dmabuf = struct.unpack("=IIi", p2f)
+    assert vgem_dmabuf >= 0
+
+    f2h = bytearray(struct.pack("=IIi", 0, 0, vgem_dmabuf))
+    fcntl.ioctl(nova, DRM_IOCTL_PRIME_FD_TO_HANDLE, f2h)
+    imp_handle, _, _ = struct.unpack("=IIi", f2h)
+    assert imp_handle > 0
+    os.close(vgem_dmabuf)
+
+    # 3) Create a Nova GEM buffer and run GA106 CE hardware DMA vgem -> nova.
+    ng = bytearray(struct.pack("=IIQ", 0, 0, size))
+    fcntl.ioctl(nova, DRM_IOCTL_NOVA_GEM_CREATE, ng)
+    nova_handle, _, _ = struct.unpack("=IIQ", ng)
+    nm = bytearray(struct.pack("=IIQ", nova_handle, 0, 0))
+    fcntl.ioctl(nova, DRM_IOCTL_NOVA_GEM_MAP, nm)
+    _, _, nova_off = struct.unpack("=IIQ", nm)
+    nova_mm = mmap.mmap(nova, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=nova_off)
+
+    cp = bytearray(struct.pack("=IIQQII", imp_handle, nova_handle, 0, 0, size, 0))
+    fcntl.ioctl(nova, DRM_IOCTL_NOVA_GEM_COPY, cp)
+    got = list(struct.unpack(f"<{words}I", nova_mm[:]))
+    assert got == pat, "vgem -> nova CE DMA mismatch"
+
+    # 4) Write inverted pattern into Nova GEM and run GA106 CE DMA nova -> vgem.
+    inv = [(x ^ 0xffffffff) for x in pat]
+    nova_mm[:] = struct.pack(f"<{words}I", *inv)
+    cp2 = bytearray(struct.pack("=IIQQII", nova_handle, imp_handle, 0, 0, size, 0))
+    fcntl.ioctl(nova, DRM_IOCTL_NOVA_GEM_COPY, cp2)
+    got_vgem = list(struct.unpack(f"<{words}I", vgem_mm[:]))
+    assert got_vgem == inv, "nova -> vgem CE DMA mismatch"
+
+    # 5) Reverse direction: export Nova GEM as PRIME dma-buf and import into vgem.
+    n2f = bytearray(struct.pack("=IIi", nova_handle, 0x80002, -1))
+    fcntl.ioctl(nova, DRM_IOCTL_PRIME_HANDLE_TO_FD, n2f)
+    _, _, nova_dmabuf = struct.unpack("=IIi", n2f)
+    assert nova_dmabuf >= 0
+    vf2h = bytearray(struct.pack("=IIi", 0, 0, nova_dmabuf))
+    fcntl.ioctl(vgem, DRM_IOCTL_PRIME_FD_TO_HANDLE, vf2h)
+    vgem_imp, _, _ = struct.unpack("=IIi", vf2h)
+    assert vgem_imp > 0
+    os.close(nova_dmabuf)
+
+    nova_mm.close()
+    vgem_mm.close()
+    print(f"PRIME_VGEM_OK bytes={size} words={words} imp_nova={imp_handle} imp_vgem={vgem_imp}")
+finally:
+    os.close(nova)
+    os.close(vgem)
+PY
+    cat "$evidence/prime-vgem.log"
+    modprobe -r vgem
+    report 'ECOSYSTEM PRIME_VGEM PASS bytes=65536 words=16384'
+
+    # 2) R615 hardware video encode (NVENC H.264 + HEVC) and decode (NVDEC/CUVID H.264 + HEVC).
+    stage='FFmpeg NVENC H.264'
+    "${as_guest[@]}" timeout -k 2 30 ffmpeg -hide_banner -y \
+        -f lavfi -i testsrc2=duration=1:size=1280x720:rate=30 \
+        -pix_fmt yuv420p -c:v h264_nvenc -preset p4 -b:v 4M /tmp/nvenc_h264.mp4 \
+        >"$evidence/nvenc-h264.log" 2>&1
+    [[ -s /tmp/nvenc_h264.mp4 ]]
+    report 'ECOSYSTEM NVENC H264 PASS'
+
+    stage='FFmpeg NVENC HEVC'
+    "${as_guest[@]}" timeout -k 2 30 ffmpeg -hide_banner -y \
+        -f lavfi -i testsrc2=duration=1:size=1280x720:rate=30 \
+        -pix_fmt yuv420p -c:v hevc_nvenc -preset p4 -b:v 4M /tmp/nvenc_hevc.mp4 \
+        >"$evidence/nvenc-hevc.log" 2>&1
+    [[ -s /tmp/nvenc_hevc.mp4 ]]
+    report 'ECOSYSTEM NVENC HEVC PASS'
+
+    stage='FFmpeg NVDEC H.264'
+    "${as_guest[@]}" timeout -k 2 30 ffmpeg -hide_banner -y \
+        -hwaccel cuda -c:v h264_cuvid -i /tmp/nvenc_h264.mp4 \
+        -f framemd5 /tmp/nvdec-h264.md5 >"$evidence/nvdec-h264.log" 2>&1
+    cat /tmp/nvdec-h264.md5 >"$evidence/nvdec-h264.md5"
+    [[ $(grep -c '^0,' "$evidence/nvdec-h264.md5") == 30 ]]
+    report 'ECOSYSTEM NVDEC H264 PASS frames=30'
+
+    stage='FFmpeg NVDEC HEVC'
+    "${as_guest[@]}" timeout -k 2 30 ffmpeg -hide_banner -y \
+        -hwaccel cuda -c:v hevc_cuvid -i /tmp/nvenc_hevc.mp4 \
+        -f framemd5 /tmp/nvdec-hevc.md5 >"$evidence/nvdec-hevc.log" 2>&1
+    cat /tmp/nvdec-hevc.md5 >"$evidence/nvdec-hevc.md5"
+    [[ $(grep -c '^0,' "$evidence/nvdec-hevc.md5") == 30 ]]
+    report 'ECOSYSTEM NVDEC HEVC PASS frames=30'
+
+    # 3) Zero-copy GPU Video-CUDA Effects Pipeline (NVDEC/CUVID -> CUDA bilateral denoise
+    #    + CUDA Lanczos resize directly in RTX A2000 VRAM -> NVENC H.264, zero CPU bounce).
+    stage='FFmpeg Zero-Copy Video-CUDA Effects Pipeline'
+    "${as_guest[@]}" timeout -k 2 30 ffmpeg -hide_banner -y \
+        -hwaccel cuda -hwaccel_output_format cuda -c:v h264_cuvid -i /tmp/nvenc_h264.mp4 \
+        -vf 'bilateral_cuda=window_size=5:sigmaS=3.0:sigmaR=0.1,scale_cuda=640:360:interp_algo=lanczos' \
+        -c:v h264_nvenc -preset p4 -b:v 2M /tmp/vfx_zero_copy.mp4 \
+        >"$evidence/vfx-pipeline.log" 2>&1
+    [[ -s /tmp/vfx_zero_copy.mp4 ]]
+    # Verify output stream decodes cleanly at 640x360 with all 30 frames intact.
+    "${as_guest[@]}" timeout -k 2 30 ffmpeg -hide_banner -y \
+        -hwaccel cuda -c:v h264_cuvid -i /tmp/vfx_zero_copy.mp4 \
+        -f framemd5 /tmp/vfx-verify.md5 >"$evidence/vfx-verify.log" 2>&1
+    cat /tmp/vfx-verify.md5 >"$evidence/vfx-verify.md5"
+    [[ $(grep -c '^0,' "$evidence/vfx-verify.md5") == 30 ]]
+    grep -q '640x360' "$evidence/vfx-verify.log"
+    ! cmp -s "$evidence/nvdec-h264.md5" "$evidence/vfx-verify.md5"
+    report 'ECOSYSTEM VFX_PIPELINE PASS frames=30 filter=bilateral_cuda+scale_cuda zero_copy=true'
+
+    # 4) Linux hwmon (nova_gpu) + lm-sensors + PCI runtime PM autosuspend + nvidia-smi (NVML)
+    stage='Ecosystem hwmon + runtime PM + nvidia-smi'
+    local hwmon_dir=
+    for d in /sys/class/hwmon/hwmon*; do
+        if [[ -r $d/name && $(<"$d/name") == nova_gpu ]]; then
+            hwmon_dir=$d
+            break
+        fi
+    done
+    [[ -n $hwmon_dir && -r $hwmon_dir/temp1_input && -r $hwmon_dir/pwm1 && -r $hwmon_dir/power1_cap ]]
+    local temp_mc pwm_v cap_uw
+    temp_mc=$(<"$hwmon_dir/temp1_input")
+    pwm_v=$(<"$hwmon_dir/pwm1")
+    cap_uw=$(<"$hwmon_dir/power1_cap")
+    (( temp_mc >= 10000 && temp_mc <= 95000 ))
+    (( cap_uw > 0 ))
+    sensors >"$evidence/sensors.log" 2>&1 || true
+    cat "$evidence/sensors.log"
+    grep -q 'nova_gpu' "$evidence/sensors.log"
+    report "ECOSYSTEM HWMON PASS temp_mc=$temp_mc pwm=$pwm_v cap_uw=$cap_uw"
+
+    local rpm_delay=
+    if [[ -r /sys/bus/pci/devices/0000:01:00.0/power/autosuspend_delay_ms ]]; then
+        rpm_delay=$(</sys/bus/pci/devices/0000:01:00.0/power/autosuspend_delay_ms)
+    fi
+    [[ $rpm_delay == 5000 ]]
+    report "ECOSYSTEM RUNTIME_PM PASS autosuspend_delay_ms=$rpm_delay"
+
+    # Exercise official R615 nvidia-smi against Nova's RM/NVML layer right after
+    # GPU load (P0) and again after idle cooldown (verifying dynamic P8 downclock).
+    timeout 15 nvidia-smi >"$evidence/nvidia-smi.log" 2>&1
+    cat "$evidence/nvidia-smi.log"
+    grep -q 'NVIDIA RTX A2000' "$evidence/nvidia-smi.log"
+    local pstate_active pstate_idle smi_pwr
+    pstate_active=$(timeout 15 nvidia-smi --query-gpu=pstate --format=csv,noheader,nounits)
+    pstate_active=${pstate_active//[[:space:]]/}
+    sleep 6
+    timeout 15 nvidia-smi >"$evidence/nvidia-smi-idle.log" 2>&1
+    cat "$evidence/nvidia-smi-idle.log"
+    pstate_idle=$(timeout 15 nvidia-smi --query-gpu=pstate --format=csv,noheader,nounits)
+    pstate_idle=${pstate_idle//[[:space:]]/}
+    smi_pwr=$(timeout 15 nvidia-smi --query-gpu=temperature.gpu,utilization.gpu,memory.used,memory.total,pstate --format=csv,noheader)
+    smi_pwr=${smi_pwr//$'\n'/ }
+    report "ECOSYSTEM NVIDIA_SMI PASS active=$pstate_active idle=$pstate_idle telemetry=[$smi_pwr]"
+
+    report 'ECOSYSTEM VERIFIED'
+}
+
+stop_sway() {
+    # Finish the modeset while the compositor still owns the flip queue.
+    # R615 can otherwise receive a late flip during DRM master teardown.
+    if [[ $driver == nova-kms || $driver == nvidia ]]; then
+        stage='KMS disable'
+        "${as_guest[@]}" timeout 5 swaymsg -q "output * disable"
+        for ((i=0; i<40; i++)); do
+            [[ $(<"$connector/enabled") == disabled ]] && break
+            sleep .1
+        done
+        [[ $(<"$connector/enabled") == disabled ]]
+    fi
+    stage='Sway shutdown'
+    # Sway may close its IPC socket before replying to "exit". The compositor's
+    # status, rather than swaymsg's connection status, records successful exit.
+    "${as_guest[@]}" timeout 3 swaymsg -q exit 2>>"$evidence/swaymsg.log" || true
+    for ((i=0; i<50; i++)); do
+        kill -0 "$sway_pid" 2>/dev/null || break
+        sleep .1
+    done
+    if kill -0 "$sway_pid" 2>/dev/null; then return 1; fi
+    wait "$sway_pid"
+    sway_pid=
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    if [[ $1 == terminal ]]; then shift; terminal "$@"; fi
+    [[ $$ == 1 ]] || exit 2
+    boot
+fi

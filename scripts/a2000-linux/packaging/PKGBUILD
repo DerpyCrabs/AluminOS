@@ -1,0 +1,112 @@
+# Arch Linux PKGBUILD for the Rust Nova daily-driver GPU kernel & modules (Linux 7.4-rc7 + GA106/AD102 Nova).
+# Builds a self-contained Rust-enabled kernel with nova_core.ko, nova_drm.ko, ntsync,
+# fbdev console, HMM mirror, udev rules, modprobe config, and Mesa Zink defaults.
+# Note: AD102 (RTX 4090) support in chipset.rs is statically prepared and untested on hardware.
+
+pkgbase=linux-nova-gpu
+pkgname=("$pkgbase" "$pkgbase-headers")
+pkgver=7.4rc7.nova1
+pkgrel=1
+pkgdesc='Linux kernel with Rust Nova daily-driver GPU stack (KMS, NVK, R615 Vulkan/CUDA/DLSS/NVENC/NVDEC, Zink)'
+arch=('x86_64')
+url='https://github.com/torvalds/linux'
+license=('GPL-2.0-only')
+makedepends=(
+    'bc' 'bindgen' 'clang' 'cpio' 'gettext' 'git' 'libelf' 'lld' 'llvm'
+    'pahole' 'perl' 'python' 'rust' 'rust-src' 'tar' 'xz' 'zstd'
+)
+options=('!debug' '!strip')
+
+_commit=5c47761b404470f779cf524b06adf402d7754fe2
+_repo_root="${NOVA_REPO_ROOT:-$(realpath "$startdir/../../..")}"
+
+prepare() {
+    if [[ ! -d "$srcdir/linux" ]]; then
+        git init "$srcdir/linux"
+        git -C "$srcdir/linux" fetch --depth=1 https://github.com/torvalds/linux.git "$_commit"
+        git -C "$srcdir/linux" checkout --detach FETCH_HEAD
+    fi
+    git -C "$srcdir/linux" apply --check "$_repo_root/drivers/linux-a2000/nova.patch"
+    git -C "$srcdir/linux" apply "$_repo_root/drivers/linux-a2000/nova.patch"
+
+    local drv="$_repo_root/drivers/linux-a2000"
+    local drm_dst="$srcdir/linux/drivers/gpu/drm/nova"
+    local gsp_dst="$srcdir/linux/drivers/gpu/nova-core/gsp"
+    mkdir -p "$gsp_dst/display" "$gsp_dst/r615"
+
+    for f in kms.rs bar_file.rs rm.rs rm_import.rs rm_chr.rs rm_uvm.rs rm_uvm_file.rs rm_hmm.rs \
+             rm_modeset.rs rm_semsurf.rs rm_abi.rs rm_dma.rs rm_channel.rs rm_event.rs rm_fifo.rs \
+             rm_map.rs rm_heap.rs rm_bus.rs rm_ctrl.rs rm_fb.rs rm_gr.rs rm_caps.rs rm_client.rs \
+             rm_query.rs rm_system.rs; do
+        cp "$drv/$f" "$drm_dst/$f"
+    done
+    cp "$drv/rm_nonstall.rs" "$srcdir/linux/drivers/gpu/nova-core/irq/rm_nonstall.rs"
+    sed '/^#\[cfg(not(test))\]/,$d' "$_repo_root/kernel/src/nvidia/nvidia_gsp.rs" >"$gsp_dst/r615/gsp_image.rs"
+    sed '/^#\[cfg(not(test))\]/,$d' "$_repo_root/kernel/src/nvidia/nvidia_firmware.rs" >"$gsp_dst/r615/booter_image.rs"
+    cp "$_repo_root/kernel/src/nvidia/nvidia_gpu_vm.rs" "$gsp_dst/display/gpu_vm.rs"
+    cp "$_repo_root/kernel/src/nvidia/nvidia_video.rs" "$gsp_dst/display/nvidia_video.rs"
+    for f in fault_slot.rs rm_fault.rs local.rs display/video_channel.rs r615.rs r615/r615_wire.rs \
+             r615/rm_notify.rs r615/r615_args.rs r615/r615_falcon.rs display.rs display/rm_bus.rs \
+             display/rm_ctrl.rs display/rm_fb.rs display/rm_gr.rs display/rm_query.rs \
+             display/rm_pte.rs display/rm_promote.rs display/rm_fifo.rs display/render_info.rs \
+             display/compute_channel.rs display/gr_channel.rs display/gr_memory.rs display/copy.rs \
+             display/direct.rs display/ce_probe.rs display/outputs.rs display/edid.rs \
+             display/channel.rs display/core_dma.rs display/instance.rs display/live_vm.rs \
+             display/modes.rs display/scanout.rs display/imp.rs display/route.rs display/present.rs; do
+        cp "$drv/${f##*/}" "$gsp_dst/$f"
+    done
+}
+
+build() {
+    cd "$srcdir/linux"
+    local make_opts=(LLVM=1 KCFLAGS=-O3 -j"$(nproc)")
+    make "${make_opts[@]}" rustavailable
+    if [[ -f /proc/config.gz ]]; then
+        zcat /proc/config.gz > .config
+    else
+        make "${make_opts[@]}" x86_64_defconfig
+    fi
+    scripts/config --file .config \
+        --enable RUST --enable DRM --enable DRM_FBDEV_EMULATION --enable FRAMEBUFFER_CONSOLE \
+        --enable RUST_DRM_GEM_SHMEM_HELPER --enable HMM_MIRROR --enable HWMON \
+        --disable DRM_NOUVEAU \
+        --module NOVA_CORE --module DRM_NOVA --module NTSYNC
+    make "${make_opts[@]}" olddefconfig
+    make "${make_opts[@]}" bzImage modules
+}
+
+package_linux-nova-gpu() {
+    depends=('coreutils' 'kmod' 'initramfs')
+    optdepends=('mesa: Mesa NVK Vulkan and Zink OpenGL/GLES'
+                'nvidia-utils: NVIDIA R615 Vulkan ICD, CUDA, NVENC/NVDEC, nvidia-smi')
+    cd "$srcdir/linux"
+    local kver
+    kver=$(make -s kernelrelease)
+    local moddir="$pkgdir/usr/lib/modules/$kver"
+    install -Dm644 "$(make -s image_name)" "$moddir/vmlinuz"
+    echo "$pkgbase" | install -Dm644 /dev/stdin "$moddir/pkgbase"
+    make INSTALL_MOD_PATH="$pkgdir/usr" INSTALL_MOD_STRIP=1 modules_install
+    rm -f "$moddir/build"
+
+    install -Dm644 "$_repo_root/scripts/a2000-linux/packaging/99-nova-gpu.rules" \
+        "$pkgdir/etc/udev/rules.d/99-nova-gpu.rules"
+    install -Dm644 "$_repo_root/scripts/a2000-linux/packaging/nova-zink.sh" \
+        "$pkgdir/etc/profile.d/nova-zink.sh"
+    install -Dm644 "$_repo_root/scripts/a2000-linux/packaging/nova-modprobe.conf" \
+        "$pkgdir/etc/modprobe.d/nova.conf"
+}
+
+package_linux-nova-gpu-headers() {
+    pkgdesc="Headers and scripts for building out-of-tree modules for $pkgbase"
+    depends=("$pkgbase=$pkgver-$pkgrel")
+    cd "$srcdir/linux"
+    local kver
+    kver=$(make -s kernelrelease)
+    local builddir="$pkgdir/usr/lib/modules/$kver/build"
+    install -Dt "$builddir" -m644 .config Makefile Module.symvers System.map vmlinux
+    install -Dt "$builddir/kernel" -m644 kernel/Makefile
+    install -Dt "$builddir/arch/x86" -m644 arch/x86/Makefile
+    cp -t "$builddir" -a scripts include
+    cp -t "$builddir/arch/x86" -a arch/x86/include
+    install -Dt "$builddir/tools/objtool" tools/objtool/objtool
+}

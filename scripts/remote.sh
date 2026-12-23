@@ -99,7 +99,10 @@ elif [[ -n "$machine" ]]; then
     target=$(python3 "$root/scripts/machine_config.py" "$machine" arch)
     runner_override=$(python3 "$root/scripts/machine_config.py" "$machine" runner)
 fi
-case "$action" in intel-gpu-hold|intel-gpu-release|intel-gpu-check|intel-gpu-prepare|intel-gpu-test|usb-audio-sink-check|usbip-fixture-check|intel-qemu-build|qemu-usb-build|usb-fixture-check|usb-fixture-prepare|system-check|ext4-check|vfio|vfio-setup|build|run|host-test|arch-check|deploy-physical) ;; *) echo 'unknown runner action' >&2; exit 2 ;; esac
+case "$action" in a2000-linux|intel-gpu-hold|intel-gpu-release|intel-gpu-check|intel-gpu-prepare|intel-gpu-test|usb-audio-sink-check|usbip-fixture-check|intel-qemu-build|qemu-usb-build|usb-fixture-check|usb-fixture-prepare|system-check|ext4-check|vfio|vfio-setup|build|run|host-test|arch-check|deploy-physical) ;; *) echo 'unknown runner action' >&2; exit 2 ;; esac
+if [[ "$action" == a2000-linux && "$machine" != mind ]]; then
+    echo 'a2000-linux requires --machine mind' >&2; exit 2
+fi
 if [[ ( "$action" == intel-gpu-check || "$action" == intel-gpu-prepare || "$action" == intel-gpu-hold || "$action" == intel-gpu-release ) && "$machine" != mind && "$machine" != thinkpad ]]; then
     echo 'Intel hardware qualification requires --machine mind or thinkpad' >&2; exit 2
 fi
@@ -125,7 +128,7 @@ if [[ "$action" == run && "${ALUMINOS_DIAGNOSTIC:-}" == smp-deadlines && ( "$gpu
     if [[ ${#timeout} -gt 4 || "$timeout" -gt "$limit" ]]; then
         echo "Virtual diagnostic timeout must be 1..$limit seconds" >&2; exit 2
     fi
-elif [[ ( "$action" == vfio || "$action" == vfio-setup || "$action" == run ) && ( ${#timeout} -gt 3 || "$timeout" -gt 300 ) ]]; then
+elif [[ ( "$action" == vfio || "$action" == vfio-setup || "$action" == a2000-linux || "$action" == run ) && ( ${#timeout} -gt 3 || "$timeout" -gt 300 ) ]]; then
     echo 'VFIO timeout must be 1..300 seconds per cycle' >&2; exit 2
 fi
 if [[ -n ${ALUMINOS_VFIO_CYCLES:-} ]]; then
@@ -211,7 +214,7 @@ run_one() (
     printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$qemu_pinning" "$jobs" "$machine" "$usb_ethernet" "$gpu_selection" "$journal_peer" "$boot_media" "$stress_seed"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the runner validates each setting before use.
-    for name in ALUMINOS_VM_MEMORY_MIB ALUMINOS_VM_INTERACTIVE ALUMINOS_VM_HOST_INPUT ALUMINOS_VM_ROOT_SNAPSHOT ALUMINOS_DEPLOY_EXT4 ALUMINOS_DEPLOY_ESP ALUMINOS_DEPLOY_BOOTNEXT ALUMINOS_DEPLOY_VERIFY_ONLY ALUMINOS_DEPLOY_REBOOT ALUMINOS_DEPLOY_WATCHDOG ALUMINOS_HOST_TEST_FILTER ALUMINOS_STRESS_CIPHER ALUMINOS_SNTP_SERVER ALUMINOS_INTEL_GPU ALUMINOS_INTEL_SUBMISSION ALUMINOS_VFIO_LPSS_I2C ALUMINOS_VFIO_WIFI ALUMINOS_WIFI_PROFILE ALUMINOS_NVME ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_DIAGNOSTIC ALUMINOS_VFIO_CYCLES ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_OBSERVE CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_INPUT_LATENCY; do
+    for name in ALUMINOS_A2000_DRIVER ALUMINOS_A2000_SECONDS ALUMINOS_A2000_GAME ALUMINOS_A2000_KERNEL ALUMINOS_VM_MEMORY_MIB ALUMINOS_VM_INTERACTIVE ALUMINOS_VM_HOST_INPUT ALUMINOS_VM_ROOT_SNAPSHOT ALUMINOS_DEPLOY_EXT4 ALUMINOS_DEPLOY_ESP ALUMINOS_DEPLOY_BOOTNEXT ALUMINOS_DEPLOY_VERIFY_ONLY ALUMINOS_DEPLOY_REBOOT ALUMINOS_DEPLOY_WATCHDOG ALUMINOS_HOST_TEST_FILTER ALUMINOS_STRESS_CIPHER ALUMINOS_SNTP_SERVER ALUMINOS_INTEL_GPU ALUMINOS_INTEL_SUBMISSION ALUMINOS_VFIO_LPSS_I2C ALUMINOS_VFIO_WIFI ALUMINOS_WIFI_PROFILE ALUMINOS_NVME ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_DIAGNOSTIC ALUMINOS_VFIO_CYCLES ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_OBSERVE CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_INPUT_LATENCY; do
         if [[ -v "$name" ]]; then
             printf -v argument ' %q' "$name=${!name}"
             remote_command+=$argument
@@ -229,6 +232,9 @@ machine=${7:-}
 if [[ -n "$machine" ]]; then
     export ALUMINOS_MACHINE="$machine"
     export ALUMINOS_ARCH=$(python3 scripts/machine_config.py "$machine" arch)
+fi
+if [[ "$2" == a2000-linux ]]; then
+    exec python3 -B scripts/a2000-linux/run.py --timeout "$4" --driver "${ALUMINOS_A2000_DRIVER:-nova}" --seconds "${ALUMINOS_A2000_SECONDS:-5}" --game "${ALUMINOS_A2000_GAME:-arcade}" --pinning "${5:-}"
 fi
 export ALUMINOS_VFIO_ESP="$PWD/target/system/${machine:-mind}/fat"
 if [[ -n "${5:-}" ]]; then export ALUMINOS_QEMU_PINNING="$5"; else unset ALUMINOS_QEMU_PINNING; fi
@@ -368,7 +374,7 @@ REMOTE
     local collection_status=0
     local -a reader=()
     # Passthrough runs create root-owned fixture directories on the runner.
-    if [[ "$usb_ethernet" == hub || -n "$boot_media" || "$gpu_selection" == intel ]]; then
+    if [[ "$action" == a2000-linux || "$usb_ethernet" == hub || -n "$boot_media" || "$gpu_selection" == intel ]]; then
         reader=(--rsync-path='sudo -n rsync')
     fi
     # Fetch only this invocation's results, never the accumulated run history.

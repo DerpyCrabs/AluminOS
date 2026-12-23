@@ -1,0 +1,6 @@
+# AluminOS Nova GPU daily-driver udev rules (GA106 / RTX A2000 verified; AD102 static)
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", GROUP="video", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", GROUP="render", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="nova-rm", GROUP="render", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="misc", KERNEL=="nvidia*", GROUP="render", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="misc", KERNEL=="nvidiactl", GROUP="render", MODE="0660", TAG+="uaccess"

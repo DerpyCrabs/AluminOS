@@ -1,0 +1,94 @@
+--- a/wsi_common_wayland.c
++++ b/wsi_common_wayland.c
+@@ -109,4 +109,6 @@
+ 
+    struct wl_shm *wl_shm;
++   uint32_t shm_global;
++   bool has_shm_global;
+    struct zwp_linux_dmabuf_v1 *wl_dmabuf;
+    struct zwp_linux_dmabuf_feedback_v1 *wl_dmabuf_feedback;
+@@ -261,5 +263,5 @@
+ wsi_wl_use_explicit_sync(struct wsi_wl_display *display, struct wsi_device *device)
+ {
+-   return wsi_device_supports_explicit_sync(device) &&
++   return display->wl_dmabuf && wsi_device_supports_explicit_sync(device) &&
+           display->wl_syncobj != NULL;
+ }
+@@ -1504,10 +1506,11 @@
+    struct wsi_wl_display *display = data;
+ 
+-   if (display->sw) {
+-      if (strcmp(interface, wl_shm_interface.name) == 0) {
+-         display->wl_shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
+-         wl_shm_add_listener(display->wl_shm, &shm_listener, display);
+-      }
+-   } else {
++   /* Registry order is arbitrary. Defer shm binding so formats from
++    * different transports cannot be mixed in the same list. */
++   if (strcmp(interface, wl_shm_interface.name) == 0) {
++      display->shm_global = name;
++      display->has_shm_global = true;
++   }
++   if (!display->sw) {
+       if (strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0 && version >= 3) {
+          display->wl_dmabuf =
+@@ -1662,4 +1665,10 @@
+    /* Round-trip to get wl_shm and zwp_linux_dmabuf_v1 globals */
+    wl_display_roundtrip_queue(display->wl_display, display->queue);
++   if (!display->wl_dmabuf && display->has_shm_global) {
++      display->wl_shm = wl_registry_bind(registry, display->shm_global,
++                                         &wl_shm_interface, 1);
++      if (display->wl_shm)
++         wl_shm_add_listener(display->wl_shm, &shm_listener, display);
++   }
+    if (!display->wl_dmabuf && !display->wl_shm) {
+       result = VK_ERROR_SURFACE_LOST_KHR;
+@@ -3944,5 +3953,5 @@
+    uint32_t num_drm_modifiers = 0;
+    const uint64_t *drm_modifiers = NULL;
+-   if (wsi_device->sw) {
++   if (wsi_wl_surface->display->wl_shm) {
+       cpu_image_params = (struct wsi_cpu_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_CPU,
+--- a/wsi_common.c
++++ b/wsi_common.c
+@@ -581,7 +581,10 @@
+ 
+ #ifdef HAVE_LIBDRM
+-   result = wsi_drm_init_swapchain_implicit_sync(chain);
+-   if (result != VK_SUCCESS)
+-      goto fail;
++   /* CPU readback has no dma-buf fd to receive a sync_file. */
++   if (chain->image_info.image_type == WSI_IMAGE_TYPE_DRM) {
++      result = wsi_drm_init_swapchain_implicit_sync(chain);
++      if (result != VK_SUCCESS)
++         goto fail;
++   }
+ #endif
+ 
+@@ -2912,7 +2915,12 @@
+       }
+ 
+-      if (wsi->sw) {
+-         wsi->WaitForFences(vk_device_to_handle(dev),
+-                            1, &swapchain->fences[image_index], true, ~0ull);
++      /* A CPU consumer must see the completed readback even when a
++       * hardware Vulkan device presents to a compositor without dma-buf. */
++      if (wsi->sw || swapchain->image_info.image_type == WSI_IMAGE_TYPE_CPU) {
++         results[i] = wsi->WaitForFences(vk_device_to_handle(dev), 1,
++                                          &swapchain->fences[image_index],
++                                          true, ~0ull);
++         if (results[i] != VK_SUCCESS)
++            continue;
+       }
+ 
+@@ -3109,5 +3117,7 @@
+    VkMemoryPropertyFlags req_props = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+ 
+-   if (wsi->sw)
+-      req_props |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++   /* CPU presentation reads every byte of the image even on a hardware
++    * renderer. Prefer cached readback over a write-combined PCI aperture.
++    * wsi_select_memory_type retries without HOST_CACHED if unavailable. */
++   req_props |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+ 

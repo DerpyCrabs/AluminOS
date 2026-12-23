@@ -3,15 +3,15 @@
 //! Callers retain admitted DMA backing and RM memory handles through quiescence.
 #![forbid(unsafe_code)]
 
-/// GA10X dual PD0: small[20:12] or big[20:16], MIT kern_gmmu_fmt_ga10x.c.
+/// GA10X dual PD0: small[20:12], big[20:16], or 2 MiB huge PTE in PD0[28:21], MIT kern_gmmu_fmt_ga10x.c.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum LeafSize {Small4K,Big64K}
+pub enum LeafSize {Small4K,Big64K,Huge2M}
 impl LeafSize {
-    pub fn bytes(self)->u64 {match self {Self::Small4K=>4096,Self::Big64K=>65536}}
-    fn shift(self)->u32 {match self {Self::Small4K=>12,Self::Big64K=>16}}
-    fn half(self)->u64 {match self {Self::Small4K=>8,Self::Big64K=>0}}
-    fn count(self)->u64 {match self {Self::Small4K=>512,Self::Big64K=>32}}
-    fn opposite(self)->Self {match self {Self::Small4K=>Self::Big64K,Self::Big64K=>Self::Small4K}}
+    pub fn bytes(self)->u64 {match self {Self::Small4K=>4096,Self::Big64K=>65536,Self::Huge2M=>2<<20}}
+    fn shift(self)->u32 {match self {Self::Small4K=>12,Self::Big64K=>16,Self::Huge2M=>21}}
+    fn half(self)->u64 {match self {Self::Small4K=>8,Self::Big64K|Self::Huge2M=>0}}
+    fn count(self)->u64 {match self {Self::Small4K=>512,Self::Big64K=>32,Self::Huge2M=>256}}
+    fn opposite(self)->Self {match self {Self::Small4K=>Self::Big64K,Self::Big64K|Self::Huge2M=>Self::Small4K}}
 }
 #[cfg(test)]
 pub const TABLE_BYTES: usize = 5 * 4096;
@@ -279,7 +279,7 @@ fn walk_leaf(tables:&mut impl Tables,root:u64,va:u64,create:bool)->Result<Option
 /// storage remains owned even after its pointer is retired; caller invalidates
 /// this PDB before any queue resumes or address/backing can be reused.
 pub fn walk_leaf_sized(tables:&mut impl Tables,root:u64,va:u64,create:bool,size:LeafSize)->Result<Option<u64>,Error> {
-    if root==0 || root&4095!=0 || root>=1<<40 || va<VA_BASE || va>=VA_LIMIT || va&(size.bytes()-1)!=0 {return Err(Error::Address);}
+    if size==LeafSize::Huge2M || root==0 || root&4095!=0 || root>=1<<40 || va<VA_BASE || va>=VA_LIMIT || va&(size.bytes()-1)!=0 {return Err(Error::Address);}
     let mut table=root;let mut visited=[0u64;5];visited[0]=root;
     for (level,(shift,mask,stride,half)) in [(47,3,8,0),(38,511,8,0),(29,511,8,0),(21,255,16,8)].into_iter().enumerate() {
         let half=if level==3 {size.half()}else{half};

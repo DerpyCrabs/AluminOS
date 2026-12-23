@@ -97,6 +97,19 @@ version = 1
 
 "kernel/src/device_smoke.rs" = 1
 
+"drivers/linux-a2000/kms.rs" = 41 # ADR 0145, multi-head DRM callbacks (atomic_check/commit/enable/disable/detect/HPD), GEM backing and paired shadow access.
+"drivers/linux-a2000/hwmon.rs" = 13 # Linux hwmon_device_register_with_info FFI callbacks and BAR0 sensor read.
+"drivers/linux-a2000/bar_file.rs" = 14 # ADR 0145, single-lease BAR1 mapping and invalidation.
+"drivers/linux-a2000/rm_modeset.rs" = 2 # Pinned modeset registration and head semaphore access.
+"drivers/linux-a2000/rm_uvm_file.rs" = 7 # Pinned miscdevice, VMA offset and ops, paired open/close callbacks owning a Pool Arc.
+"drivers/linux-a2000/rm_hmm.rs" = 74 # Linux VMA fault/mkwrite/mremap ops, HMM mmu_interval_notifier/hmm_range_fault/DMA map, DEVICE_PRIVATE migrate_vma VRAM migration, and sleepable fault workqueue.
+"drivers/linux-a2000/rm_import.rs" = 5 # Opaque same-adapter PRIME handles and import ioctl.
+"drivers/linux-a2000/rm_semsurf.rs" = 16 # Authenticated semaphore memory, DRM ioctls and sync files.
+"drivers/linux-a2000/rm.rs" = 25
+"drivers/linux-a2000/rm_chr.rs" = 31 # ADR 0145, VFS poll, revocable BARs and atomic notifier/semaphore/RUSD stores.
+"drivers/linux-a2000/nvk_device.rs" = 40 # ADR 0145, NVKMD callbacks, PRIME, GEM, sync_file import and syncobj waits.
+"drivers/linux-a2000/nvkmd.rs" = 8 # ADR 0145, userspace Mesa and libdrm FFI.
+"scripts/a2000-linux/check-vram.rs" = 3 # ADR 0145, guest CUDA memory and PTX diagnostics.
 # Virtio core and adapter reviewed in audits/2026-10-26-input-window-source.md.
 "drivers/virtio/src/lib.rs" = 2
 "drivers/virtio/src/queue.rs" = 1

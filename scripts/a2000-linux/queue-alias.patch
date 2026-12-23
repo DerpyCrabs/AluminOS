@@ -1,0 +1,37 @@
+--- a/nvk_queue.c
++++ b/nvk_queue.c
+@@ -516,4 +516,24 @@
+    if (result != VK_SUCCESS)
+       goto fail_alloc;
++
++   /* Nova has a single GR context per DRM file. Let the common runtime
++    * arbitrate ready submissions from independent logical queues, with
++    * exactly one owner of channel state, upload stream, heaps and SLM. */
++   if (index_in_family && (queue_family->queue_flags & VK_QUEUE_GRAPHICS_BIT)) {
++      vk_foreach_queue(real, &dev->vk) {
++         if (real->queue_family_index != queue->vk.queue_family_index ||
++             real->index_in_family != 0 || real->flags != queue->vk.flags)
++            continue;
++         vk_queue_set_emulated(&queue->vk, real);
++         /* Both NVK destruction paths iterate the device list forwards.
++          * Join every alias before freeing the owner's submit lock. */
++         list_del(&queue->vk.link);
++         list_addtail(&queue->vk.link, &real->link);
++         return VK_SUCCESS;
++      }
++      vk_queue_finish(&queue->vk);
++      result = VK_ERROR_INITIALIZATION_FAILED;
++      goto fail_alloc;
++   }
+ 
+    nvk_queue_heap_state_init(&queue->heap_state);
+@@ -583,4 +603,9 @@
+ nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
+ {
++   if (vk_queue_is_emulated(&queue->vk)) {
++      vk_queue_finish(&queue->vk);
++      vk_free(&dev->vk.alloc, queue);
++      return;
++   }
+    nvk_mem_stream_sync(dev, &queue->push_stream, queue->exec_ctx);
+    nvk_mem_stream_finish(dev, &queue->push_stream);
