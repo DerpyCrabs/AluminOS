@@ -75,12 +75,12 @@ struct Bank { slots: [Slot; CAP], used: u32, serial: u64 }
 @max_stack(4096)
 impl Bank {
     pub fn dispose(own self) requires(self.used == 0u32) {
-        let Bank { slots, used: _, serial: _ } = move self;
+        let Bank { slots, .. } = move self;
         for slot in move slots {
             match move slot {
                 Slot.Empty => {},
-                Slot.Handle(h) => { let TxLease { tid: _, ticket: _ } = move h; },
-                Slot.Dirty(p) => { let BufferPin { tid: _, ticket: _, key: _ } = move p; },
+                Slot.Handle(h) => { let TxLease { .. } = move h; },
+                Slot.Dirty(p) => { let BufferPin { .. } = move p; },
             }
         }
     }
@@ -156,7 +156,7 @@ fn handle(inout bank: Bank, tid: u64, ticket: u64, close: bool) -> bool {
         Slot.Handle(h) => {
             let valid = h.tid == tid && h.ticket == ticket;
             if valid && close {
-                let TxLease { tid: _, ticket: _ } = move h;
+                let TxLease { .. } = move h;
                 slot = Slot.Empty;
                 bank.used = n - 1u32;
             } else { slot = Slot.Handle(move h); }
@@ -238,7 +238,7 @@ pub fn retire(tid: u64, ticket: u64, key: u64, quarantine: bool) -> bool can(Loc
                             slot = Slot.Dirty(move p);
                             return false;
                         }
-                        let BufferPin { tid: _, ticket: _, key: _ } = move p;
+                        let BufferPin { .. } = move p;
                         slot = Slot.Empty;
                         b.used = n - 1u32;
                         return true;

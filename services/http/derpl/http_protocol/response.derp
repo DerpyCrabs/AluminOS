@@ -124,6 +124,7 @@ fn parse(head: Slice[u8], inout fields: Vec[Header], limit: usize, flags: u32) -
 
 // Feed is atomic with respect to its event batch. Only the next successful
 // feed invalidates returned indexes. A failed batch poisons the stream.
+@derive(std.core.dispose.Dispose)
 pub linear struct Stream {
     head: StrBuf, line: StrBuf, body: StrBuf, fields: Vec[Header], events: Vec[Event],
     framing: Framing, failed: bool, limit: usize, decoded: usize, flags: u32,
@@ -134,14 +135,6 @@ impl Stream {
         return Stream { head: StrBuf.new(), line: StrBuf.new(), body: StrBuf.new(), fields: Vec::[Header].new(), events: Vec::[Event].new(),
             framing: Framing { status: 0, phase: HEADER, remaining: 0, gzip: false, persistent: false },
             failed: false, limit: limit, decoded: 0, flags: flags, credit: limit, drained: true, cursor: 0, offset: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Stream { head, line, body, fields, events, framing: _, failed: _, limit: _, decoded: _, flags: _, credit: _, drained: _, cursor: _, offset: _ } = move self;
-        (move head).dispose();
-        (move line).dispose();
-        (move body).dispose();
-        (move fields).dispose();
-        (move events).dispose();
     }
     fn emit(inout self, kind: u32, start: usize, end: usize) -> Result[(), u32] can(Alloc) {
         try self.events.push(Event { kind: kind, range: Span { start: start, end: end } }) else |e| return Err(LIMIT);

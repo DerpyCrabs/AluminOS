@@ -5,6 +5,7 @@ import socket.{ Socket, Cred };
 import dns.{ send };
 
 struct Binding { addr: Address, id: u64 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Table {
     pub sockets: LinearVec[Socket], names: Vec[Binding], pub book: Ledger,
     last: u64, next: u64, pub ip: u32,
@@ -12,12 +13,6 @@ pub linear struct Table {
 impl Table {
     pub fn new() -> Table {
         return Table { sockets: LinearVec::[Socket].new(), names: Vec::[Binding].new(), book: Ledger.new(), last: 0, next: 1, ip: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Table { sockets, names, book, last: _, next: _, ip: _ } = move self;
-        (move sockets).dispose();
-        (move names).dispose();
-        (move book).dispose();
     }
     fn find(self, id: u64) -> Option[usize] {
         for i in 0usize..self.sockets.len() { if self.sockets.at[i].id == id { return Some(i); } }

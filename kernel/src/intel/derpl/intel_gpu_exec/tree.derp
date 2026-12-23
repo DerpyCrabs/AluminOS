@@ -48,9 +48,8 @@ ensures(!result.initialized && !result.lost && result.pool.next == 1usize && res
 }
 
 pub fn release(own t: Tree) {
-    let Tree { pool: pool, scratch: _, zero: _, shared: _, live: _, initialized: _, lost: _, large: _, small: _,
-        ends: _, low: _, high: _, pages: _, dma: _ } = move t;
-    let TablePool { first: _, end: _, next: _, free: _ } = move pool;
+    let Tree { pool, .. } = move t;
+    let TablePool { .. } = move pool;
 }
 
 pub fn failed(code: u32) -> TreeResult

@@ -118,7 +118,7 @@ requires(idx < MAX_PROCS) {
     match move slot {
         TlsBankSlot.Free => { slot = TlsBankSlot.Free; },
         TlsBankSlot.Live(lease) => {
-            let TlsBankLease { pid: _, active: _ } = move lease;
+            let TlsBankLease { .. } = move lease;
             slot = TlsBankSlot.Free;
         },
     }
@@ -313,7 +313,7 @@ fn fls_drop_fallback_slot(inout slot: FlsFallbackSlot) {
     match move slot {
         FlsFallbackSlot.Free => { slot = FlsFallbackSlot.Free; },
         FlsFallbackSlot.Live(lease) => {
-            let FlsFallbackLease { pid: _, tid: _, slot: _, value: _ } = move lease;
+            let FlsFallbackLease { .. } = move lease;
             slot = FlsFallbackSlot.Free;
         },
     }
@@ -366,7 +366,7 @@ requires(idx < MAX_PROCS) {
     match move entry {
         FlsBankSlot.Free => { entry = FlsBankSlot.Free; },
         FlsBankSlot.Live(lease) => {
-            let FlsBankLease { pid: _, active: _ } = move lease;
+            let FlsBankLease { .. } = move lease;
             entry = FlsBankSlot.Free;
         },
     }

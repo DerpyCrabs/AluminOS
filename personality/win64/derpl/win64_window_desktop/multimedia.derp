@@ -12,6 +12,7 @@ pub struct Notification {
     pub fired: bool = false
 }
 
+@derive(std.core.dispose.Dispose)
 linear struct Multimedia {
     next: u32,
     periods: Vec[Period],
@@ -21,11 +22,6 @@ linear struct Multimedia {
 impl Multimedia {
     fn new() -> Multimedia {
         return Multimedia { next: 1, periods: Vec::[Period].new(), events: Vec::[Event].new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Multimedia { next: _, periods, events } = move self;
-        (move periods).dispose();
-        (move events).dispose();
     }
     fn lookup(self, id: u32) -> Option[usize] {
         for i in 0usize..self.events.len() {

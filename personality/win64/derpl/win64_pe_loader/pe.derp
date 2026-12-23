@@ -250,6 +250,7 @@ pub fn headers(b: Slice[u8]) -> Result[Pe, u32] {
     return Ok(pe);
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Directory { pub entries: Vec[Symbol], pub names: Vec[usize] }
 
 impl Directory {
@@ -264,11 +265,6 @@ impl Directory {
         return Ok(pe);
     }
 
-    pub fn dispose(own self) can(Alloc) {
-        let Directory { entries, names } = move self;
-        (move entries).dispose();
-        (move names).dispose();
-    }
 }
 
 pub fn parse(b: Slice[u8]) -> Result[Pe, u32] can(Alloc) {

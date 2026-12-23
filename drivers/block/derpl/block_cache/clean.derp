@@ -28,7 +28,7 @@ impl Clean {
             lru: [List { ..default }; 2], limit: limit, count: max(1usize, min(limit / 512, MAX_CLEAN_RANGES)), ..default };
     }
     pub fn destroy(own self, host: BcHost) can(Alloc) {
-        let Clean { index, slots, spare: _, lru: _, limit: _, count: _, meta: _, clock: _ } = move self;
+        let Clean { index, slots, .. } = move self;
         for i in 0usize..slots.len() { host.release(slots.at[i].buf); }
         (move slots).dispose();
         (move index).dispose();

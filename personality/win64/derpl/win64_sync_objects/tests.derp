@@ -348,6 +348,8 @@ fn thread_alias_grants_and_exiting_waiter() can(LockLevel <= 2, Panic) {
     var list = pair(t, 0u64);
     assert_eq(ws_arm_wait(P, B, inout list, 1u32, false).code, PENDING);
     assert_eq(ws_arm_wait(P, A, inout list, 1u32, false).code, PENDING);
+    assert_eq(ws_complete_thread(0u64, 42u32, inout w), ARG);
+    assert_eq(w.count, 0u32);
     assert_eq(ws_complete_thread(B, u32.MAX, inout w), 0u32);
     assert_eq(w.count, 1u32);
     assert_eq(w.tids[0], A);

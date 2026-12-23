@@ -42,7 +42,7 @@ fn pool_and_stack() can(Alloc, Panic, LockLevel <= 1) {
 }
 
 @test
-fn outputs_and_restore() can(Alloc, Panic, LockLevel <= 1) {
+fn outputs_and_restore() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let d = dwm_create(800, 300, 1);
     defer { assert(dwm_destroy(d)); }
     let list = [rect(0, 0, 400, 240), rect(400, 60, 400, 240)];
@@ -109,7 +109,7 @@ fn thirds_occupancy() can(Alloc, Panic, LockLevel <= 1) {
 }
 
 @test
-fn popup_serial_and_parent() can(Alloc, Panic, LockLevel <= 1) {
+fn popup_serial_and_parent() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let d = dwm_create(800, 600, 1);
     defer { assert(dwm_destroy(d)); }
     let w = dwm_add(d, rect(600, 400, 190, 180), 255);
@@ -153,13 +153,13 @@ fn close_tokens_and_switch_snapshot() can(Alloc, Panic, LockLevel <= 1) {
     assert(dwm_app(d, 2).window != c.window);
 }
 
-fn tick(d: u64, x: i32, y: i32, button: i32) can(Alloc, Panic, LockLevel <= 1) {
+fn tick(d: u64, x: i32, y: i32, button: i32) can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let events = [Input { kind: 6, value: x }, Input { kind: 7, value: y }, Input { kind: 4, value: button }];
     assert(dwm_input(d, trust(RawPtr) { raw_ptr(events[0]) }, if button < 0 { 2usize } else { 3usize }));
 }
 
 @test
-fn client_decorated_resize_preserves_the_full_content_area() can(Alloc, Panic, LockLevel <= 1) {
+fn client_decorated_resize_preserves_the_full_content_area() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let d = dwm_create(800, 600, 1);
     defer { assert(dwm_destroy(d)); }
     let original = rect(0, 0, 160, 96);
@@ -180,7 +180,7 @@ fn client_decorated_resize_preserves_the_full_content_area() can(Alloc, Panic, L
 }
 
 @test
-fn pointer_resize_snap_and_cancel() can(Alloc, Panic, LockLevel <= 1) {
+fn pointer_resize_snap_and_cancel() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let d = dwm_create(800, 600, 1);
     defer { assert(dwm_destroy(d)); }
     let original = rect(100, 50, 180, 120);
@@ -214,7 +214,7 @@ fn no_rects() -> *Rect { return trust(RawPtr) { 0usize as *Rect }; }
 fn rule(slot: u8) -> Route { return Route { to: Place { output: 0, slot: slot }, zone: 2, ..default }; }
 
 @test
-fn route_specificity_and_atomic_batch() can(Alloc, Panic, LockLevel <= 1) {
+fn route_specificity_and_atomic_batch() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let d = dwm_create(800, 600, 1);
     defer { assert(dwm_destroy(d)); }
     let w = dwm_add(d, rect(10, 30, 120, 100), 255);
@@ -250,7 +250,7 @@ fn route_specificity_and_atomic_batch() can(Alloc, Panic, LockLevel <= 1) {
 }
 
 @test
-fn chrome_tabs_and_browser_publication() can(Alloc, Panic, LockLevel <= 1) {
+fn chrome_tabs_and_browser_publication() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let d = dwm_create(600, 400, 1);
     defer { assert(dwm_destroy(d)); }
     let b = rect(40, 40, 300, 200);
@@ -282,7 +282,7 @@ fn chrome_tabs_and_browser_publication() can(Alloc, Panic, LockLevel <= 1) {
 }
 
 @test
-fn shell_capture_and_hover() can(Alloc, Panic, LockLevel <= 1) {
+fn shell_capture_and_hover() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let d = dwm_create(640, 480, 1);
     defer { assert(dwm_destroy(d)); }
     let w = dwm_add(d, rect(40, 40, 300, 200), 255);
@@ -305,7 +305,7 @@ fn shell_capture_and_hover() can(Alloc, Panic, LockLevel <= 1) {
 }
 
 @test
-fn occlusion_and_proof() can(Alloc, Panic, LockLevel <= 1) {
+fn occlusion_and_proof() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let d = dwm_create(8, 40, 1);
     defer { assert(dwm_destroy(d)); }
     let w = dwm_add(d, rect(0, 0, 8, 40), 255);
@@ -347,7 +347,7 @@ fn irreversible_close() can(Panic) {
 }
 
 @test
-fn dynamic_windows_and_atomic_restore() can(Alloc, Panic, LockLevel <= 1) {
+fn dynamic_windows_and_atomic_restore() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let d = dwm_create(640, 480, 1);
     defer { assert(dwm_destroy(d)); }
     for i in 0usize..300usize {
@@ -367,7 +367,7 @@ fn dynamic_windows_and_atomic_restore() can(Alloc, Panic, LockLevel <= 1) {
 }
 
 @test
-fn retained_source_after_close() can(Alloc, Panic, LockLevel <= 1) {
+fn retained_source_after_close() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let d = dwm_create(600, 400, 1);
     defer { assert(dwm_destroy(d)); }
     let b = rect(50, 50, 300, 200);
@@ -386,7 +386,7 @@ fn retained_source_after_close() can(Alloc, Panic, LockLevel <= 1) {
 }
 
 @test
-fn cpu_tiles_and_snapshot() can(Alloc, Panic, LockLevel <= 1) {
+fn cpu_tiles_and_snapshot() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let d = dwm_create(64, 96, 1);
     defer { assert(dwm_destroy(d)); }
     let w = dwm_add(d, rect(0, 0, 64, 96), 255);
@@ -413,7 +413,7 @@ fn cpu_tiles_and_snapshot() can(Alloc, Panic, LockLevel <= 1) {
 }
 
 @test
-fn gpu_damage_continuity_and_children() can(Alloc, Panic, LockLevel <= 1) {
+fn gpu_damage_continuity_and_children() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let d = dwm_create(640, 480, 1);
     defer { assert(dwm_destroy(d)); }
     let w = dwm_add(d, rect(40, 40, 300, 200), 255);
@@ -445,7 +445,7 @@ fn gpu_damage_continuity_and_children() can(Alloc, Panic, LockLevel <= 1) {
 }
 
 @test
-fn monitor_clip_follows_workspace_commit() can(Alloc, Panic, LockLevel <= 1) {
+fn monitor_clip_follows_workspace_commit() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let d = dwm_create(640, 480, 1);
     defer { assert(dwm_destroy(d)); }
     let both = [rect(0, 0, 320, 480), rect(320, 0, 320, 480)];

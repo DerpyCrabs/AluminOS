@@ -124,7 +124,7 @@ pub linear struct BootSession { state: BootState, fb: u64, limit: u64, start: u6
 enum Session { Idle, Active(BootSession) }
 struct Owner { id: u64, session: Session }
 fn finish(own boot: BootSession) {
-    let BootSession { state: _, fb: _, limit: _, start: _, previous: _, reads: _, resuming: _, command: _, sending: _, unsent: _, allow_fault: _ } = move boot;
+    let BootSession { .. } = move boot;
 }
 impl Owner {
     pub fn dispose(own self) {

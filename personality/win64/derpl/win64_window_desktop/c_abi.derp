@@ -69,12 +69,12 @@ fn output(ptr: *mut u8, len: usize) -> Option[MutSlice[u8]] {
 
 @export("C")
 pub fn wwd_launch_begin(start: u64, read: u64) can(Alloc, LockLevel <= 1) {
-    locked::[()] ((), |inout d| { d.launch = Launch { start: start, read: read, ..default }; });
+    locked::[()]((), |inout d| { d.launch = Launch { start: start, read: read, ..default }; });
 }
 
 @export("C")
 pub fn wwd_launch_publish(native: u64, now: u64) can(Alloc, LockLevel <= 1) {
-    locked::[()] ((), |inout d| {
+    locked::[()]((), |inout d| {
             if d.launch.start != 0 && d.launch.publish == 0 && d.windows.reverse(native) != 0 { d.launch.publish = now; }
         });
 }
@@ -106,7 +106,7 @@ pub fn wwd_reset() can(Alloc, LockLevel <= 1) {
                 let p = trust(RawPtr) { address as *mut Desktop };
                 let d = trust(RawPtr) { move *p };
                 address = 0;
-                free_typed::[Desktop](p);
+                trust(RawPtr) { free_typed::[Desktop](p); }
                 (move d).dispose();
             }
         });

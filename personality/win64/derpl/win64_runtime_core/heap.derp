@@ -16,15 +16,12 @@ pub struct WrcHeap {
     pub high: u64 = 0, pub count: u64 = 0, pub lfh: bool = false
 }
 
+@derive(std.core.dispose.Dispose)
 linear struct Segment { info: WrcHeap, blocks: Vec[WrcBlock] }
 
 // Address order encodes the free list as gaps. Deletion merges adjacent gaps
 // without allocating metadata. The high end is the bump frontier.
 impl Segment {
-    pub fn dispose(own self) can(Alloc) {
-        let Segment { info: _, blocks } = move self;
-        (move blocks).dispose();
-    }
     fn position(self, address: u64) -> usize {
         var lo = 0usize;
         var hi = self.blocks.len();
@@ -102,14 +99,11 @@ impl Segment {
     }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Memory { segments: LinearVec[Segment], serial: u64, handles: u64 }
 impl Memory {
     pub fn new() -> Memory {
         return Memory { segments: LinearVec::[Segment].new(), serial: PROCESS_HEAP + 16, handles: 2 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Memory { segments, serial: _, handles: _ } = move self;
-        (move segments).dispose();
     }
     fn segment(self, h: u64) -> Option[usize] {
         for i in 0usize..self.segments.len() { if self.segments.at[i].info.handle == h { return Some(i); } }
@@ -286,15 +280,12 @@ pub struct WrcView {
 }
 
 struct Alias { pid: u32, h: u64, id: u64, rights: u32 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Sections { objects: Vec[WrcSection], aliases: Vec[Alias], views: Vec[WrcView] }
 
 impl Sections {
     pub fn new() -> Sections {
         return Sections { objects: Vec::[WrcSection].new(), aliases: Vec::[Alias].new(), views: Vec::[WrcView].new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Sections { objects, aliases, views } = move self;
-        (move objects).dispose(); (move aliases).dispose(); (move views).dispose();
     }
     fn object(self, id: u64) -> Option[usize] {
         for i in 0usize..self.objects.len() { if self.objects.as_slice()[i].id == id { return Some(i); } }

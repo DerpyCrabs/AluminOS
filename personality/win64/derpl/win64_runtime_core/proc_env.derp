@@ -11,13 +11,10 @@ pub struct WrcHandle {
     pub signaled: bool = false, pub code: u32 = 259
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Routes { aliases: Vec[WrcHandle] }
 impl Routes {
     pub fn new() -> Routes { return Routes { aliases: Vec::[WrcHandle].new() }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Routes { aliases } = move self;
-        (move aliases).dispose();
-    }
     fn index(self, pid: u32, h: u64) -> Option[usize] {
         for i in 0usize..self.aliases.len() {
             let a = self.aliases.as_slice()[i];
@@ -131,14 +128,10 @@ pub struct WrcConsole {
 }
 
 struct Input { a: u64, b: u64, c: u64 }
+@derive(std.core.dispose.Dispose)
 linear struct Text { kind: u32, va: u64, data: Vec[u8] }
-impl Text {
-    pub fn dispose(own self) can(Alloc) {
-        let Text { kind: _, va: _, data } = move self;
-        (move data).dispose();
-    }
-}
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Process {
     state: WrcLaunch, strings: LinearVec[Text], screen: WrcConsole, cells: Vec[u32],
     input: Vec[Input], head: usize
@@ -148,10 +141,6 @@ impl Process {
     pub fn new(pid: u32, parent: u32) -> Process {
         return Process { state: WrcLaunch { pid: pid, parent: parent, ..default }, strings: LinearVec::[Text].new(),
             screen: WrcConsole { ..default }, cells: Vec::[u32].new(), input: Vec::[Input].new(), head: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Process { state: _, strings, screen: _, cells, input, head: _ } = move self;
-        (move strings).dispose(); (move cells).dispose(); (move input).dispose();
     }
     pub fn launch_bind(inout self, tid: u64, peb: u64, image: u64, source: u64) -> bool {
         if self.state.tid != 0 || self.state.exited || tid == 0 || peb == 0 || image == 0 { return false; }

@@ -140,7 +140,7 @@ fn save(inout bank: Registry, key: u64, c: Connection, free: bool) -> bool {
             var lease = move a;
             lease.state = c;
             if free {
-                let AuxLease { key: _, state: _ } = move lease;
+                let AuxLease { .. } = move lease;
                 bank.ddi[i] = 0u32;
                 slot = Slot.Free;
             } else if c.trained { slot = Slot.Linked(LinkLease { channel: move lease }); }

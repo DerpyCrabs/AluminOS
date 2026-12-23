@@ -151,18 +151,10 @@ pub fn normalize_object_path(object_name: Slice[u8]) -> Result[StrBuf, u32] can(
     ensure(!out.failed(), 8u32);
     return Ok(move out);
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct CrackedUrl {
     pub scheme: StrBuf, pub scheme_id: i32, pub host: StrBuf,
     pub service: u16, pub url_path: StrBuf, pub extra_info: StrBuf, pub secure: bool,
-}
-impl CrackedUrl {
-    pub fn dispose(own self) can(Alloc) {
-        let CrackedUrl { scheme, scheme_id: _, host, service: _, url_path, extra_info, secure: _ } = move self;
-        (move scheme).dispose();
-        (move host).dispose();
-        (move url_path).dispose();
-        (move extra_info).dispose();
-    }
 }
 pub fn bytes(s: Slice[u8]) -> Result[StrBuf, u32] can(Alloc) {
     let v = try StrBuf.from_slice(s) else |e| return Err(8u32);
@@ -219,21 +211,12 @@ fn valid_token(name: Slice[u8]) -> bool {
     }
     return name.len() != 0;
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Header { pub name: StrBuf, pub value: StrBuf }
-impl Header {
-    pub fn dispose(own self) can(Alloc) {
-        let Header { name, value } = move self;
-        (move name).dispose();
-        (move value).dispose();
-    }
-}
+@derive(std.core.dispose.Dispose)
 pub linear struct Headers { pub fields: LinearVec[Header] }
 impl Headers {
     pub fn new() -> Headers { return Headers { fields: LinearVec::[Header].new() }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Headers { fields } = move self;
-        (move fields).dispose();
-    }
     pub fn add(inout self, name: Slice[u8], value: Slice[u8]) -> Result[(), u32] can(Alloc) {
         let key = try StrBuf.from_slice(name) else |e| return Err(8u32);
         let val = try StrBuf.from_slice(value) else |e| { (move key).dispose(); return Err(8u32); };
@@ -357,13 +340,8 @@ pub fn format_raw_headers(status: u16, headers: Headers, crlf: bool) -> Result[S
     return Ok(move out);
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct HeaderQueryResult { pub number: Option[u32], pub text: StrBuf }
-impl HeaderQueryResult {
-    pub fn dispose(own self) can(Alloc) {
-        let HeaderQueryResult { number: _, text } = move self;
-        (move text).dispose();
-    }
-}
 pub fn validate_query(level: u32, custom: Slice[u8], index: u32) -> Result[(), u32] {
     let id = level & 0xffff;
     if id == WINHTTP_QUERY_CUSTOM { ensure(trim_unicode(custom).len() != 0, ERROR_INVALID_PARAMETER); }

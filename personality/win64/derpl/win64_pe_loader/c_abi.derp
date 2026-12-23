@@ -476,7 +476,7 @@ fn cleanup(inout addr: usize) can(Alloc) {
     let p = trust(RawPtr) { addr as *mut LinearVec[Loader] };
     let all = trust(RawPtr) { move *p };
     addr = 0;
-    free_typed::[LinearVec[Loader]](p);
+    trust(RawPtr) { free_typed::[LinearVec[Loader]](p); }
     (move all).dispose();
 }
 

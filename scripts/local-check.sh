@@ -268,7 +268,9 @@ for rel in ("rune_deps/input", "rune_deps/unicode", "rune_deps/image", "rune_dep
             if [[ "$mode" == no-alloc ]]; then
                 flags+=(--no-alloc)
                 if [[ "$host_arch" == x86_64 ]]; then cpu_flags+=(--no-sse); fi
-                "$derp" verify . --target-dir "$out" "${flags[@]}"
+                # All crates run concurrently. Avoid starting a full machine's
+                # worth of Z3 workers per crate and timing out queued proofs.
+                DERP_VERIFY_JOBS="${DERP_VERIFY_JOBS:-2}" "$derp" verify . --target-dir "$out" "${flags[@]}"
                 "$derp" build . "${flags[@]}" --lib --release --target "$host_arch-unknown-none-elf" "${cpu_flags[@]}" --target-dir "$out" -o "$out/lib$mod.a"
             elif [[ "$mode" == alloc ]]; then
                 if [[ "$host_arch" == x86_64 ]]; then cpu_flags+=(-mcmodel=kernel -mno-red-zone -msse2); fi

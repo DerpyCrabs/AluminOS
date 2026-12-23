@@ -8,24 +8,18 @@ const TARGET: u64 = 33554432;
 const MAX_FILE: u64 = 8388608;
 const RUN: u64 = 1048576;
 
+@derive(std.core.dispose.Dispose)
 linear struct Extent { start: u64, data: Vec[u8] }
 impl Extent {
-    pub fn dispose(own self) can(Alloc) {
-        let Extent { start: _, data } = move self;
-        (move data).dispose();
-    }
     fn end(self) -> u64 { return self.start + (self.data.len() as u64); }
 }
+@derive(std.core.dispose.Dispose)
 linear struct Dirty {
     runs: LinearVec[Extent], bytes: u64, eof: u64, cut: u64, active: bool, truncated: bool,
 }
 impl Dirty {
     fn new() -> Dirty {
         return Dirty { runs: LinearVec::[Extent].new(), bytes: 0, eof: 0, cut: u64.MAX, active: false, truncated: false };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Dirty { runs, bytes: _, eof: _, cut: _, active: _, truncated: _ } = move self;
-        (move runs).dispose();
     }
     fn trim(inout self, n: u64) can(Alloc) {
         self.active = true; self.eof = n; self.cut = min(self.cut, n); self.truncated = true;
@@ -126,7 +120,7 @@ impl CacheEntry {
         return CacheEntry { key: key, dirty: Dirty.new(), frozen: Dirty.new(), ticket: 0, clean: Vec::[u8].new(), valid: false, tick: 0, hit: 0 };
     }
     pub fn dispose(own self) can(Alloc) {
-        let CacheEntry { key: _, dirty, frozen, ticket: _, clean, valid: _, tick: _, hit: _ } = move self;
+        let CacheEntry { dirty, frozen, clean, .. } = move self;
         (move clean).dispose(); (move dirty).dispose(); (move frozen).dispose();
     }
     fn clear(inout self) can(Alloc) {
@@ -176,7 +170,7 @@ pub linear struct Cache {
 impl Cache {
     pub fn new() -> Cache { return Cache { directory: Directory.new(), entries: LinearVec::[CacheEntry].new(), tick: 0, generation: 1, meta: 1 }; }
     pub fn dispose(own self) can(Alloc) {
-        let Cache { directory, entries, tick: _, generation: _, meta: _ } = move self; (move entries).dispose(); (move directory).dispose();
+        let Cache { directory, entries, .. } = move self; (move entries).dispose(); (move directory).dispose();
     }
     fn find(self, key: u64) -> Option[usize] {
         for i in 0usize..self.entries.len() { if self.entries.at[i].key == key { return Some(i); } }

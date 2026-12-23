@@ -31,13 +31,10 @@ pub fn letter(v: u64, upper: bool) -> u8 {
 }
 
 // Allocation failure is sticky. A caller never sees a partial allocation as a successful write.
+@derive(std.core.dispose.Dispose)
 pub linear struct Writer { pub data: Vec[u8], pub failed: bool }
 impl Writer {
     pub fn new() -> Writer { return Writer { data: Vec::[u8].new(), failed: false }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Writer { data, failed: _ } = move self;
-        (move data).dispose();
-    }
     pub fn add(inout self, b: u8) can(Alloc) {
         if self.failed { return; }
         try self.data.push(b) else |e| { self.failed = true; return; }

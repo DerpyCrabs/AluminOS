@@ -26,7 +26,7 @@ pub fn alloc_zeroed_raw(size: usize, align: usize) -> *mut u8 {
 }
 
 @max_stack(4096)
-pub fn free_raw(ptr: *mut u8, size: usize, align: usize) {
+pub fn free_raw(ptr: *mut u8, size: usize, align: usize) can(RawPtr) {
     if ptr_is_null(ptr) || size == 0usize {
         return;
     }
@@ -58,7 +58,7 @@ pub fn alloc_zeroed[linear T](count: usize) -> *mut T {
 }
 
 @max_stack(4096)
-pub fn free_typed[linear T](ptr: *mut T, count: usize) {
+pub fn free_typed[linear T](ptr: *mut T, count: usize) can(RawPtr) {
     if ptr_is_null(ptr) || count == 0usize {
         return;
     }

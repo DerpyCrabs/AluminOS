@@ -46,7 +46,7 @@ linear struct Layout { items: Vec[Item], lines: Vec[Line], start: usize, width: 
 impl Layout {
     fn new() -> Layout { return Layout { items: Vec::[Item].new(), lines: Vec::[Line].new(), start: 0, width: 0 }; }
     fn dispose(own self) can(Alloc) {
-        let Layout { items, lines, start: _, width: _ } = move self;
+        let Layout { items, lines, .. } = move self;
         (move items).dispose(); (move lines).dispose();
     }
     fn finish(inout self) -> Result[(), MemErr] can(Alloc) {

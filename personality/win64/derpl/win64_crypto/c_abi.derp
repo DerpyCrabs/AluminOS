@@ -27,7 +27,7 @@ pub fn wcry_reset() can(Alloc, LockLevel <= 1) {
             let p = trust(RawPtr) { address as *mut Session };
             let table = trust(RawPtr) { move *p };
             address = 0;
-            free_typed::[Session](p);
+            trust(RawPtr) { free_typed::[Session](p); }
             (move table).dispose();
         });
 }

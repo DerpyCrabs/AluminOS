@@ -46,14 +46,14 @@ impl WritebackBatch {
     fn publish(own self) -> usize { let WritebackBatch { address } = move self; return address; }
     fn finish(own self, id: usize, cpu: usize, s: *mut Shard, reuse: bool) can(Alloc) {
         let WritebackBatch { address } = move self;
-        let snap = snapshot(address);
+        let snap = trust(RawPtr) { snapshot(address) };
         let rows = trust(RawPtr) { (*snap).runs };
         for i in 0usize..rows.len {
             let b = rows.get(i).b;
-            if !reuse || !recycle(id, s, b) { release(bank(id), cpu, b); }
+            if !reuse || !trust(RawPtr) { recycle(id, s, b) } { release(bank(id), cpu, b); }
         }
         rows.release_storage();
-        free_typed::[Snapshot](snap);
+        trust(RawPtr) { free_typed::[Snapshot](snap); }
     }
 }
 // Construct a complete immutable snapshot before detaching the prefix.
@@ -130,7 +130,7 @@ fn extract(id: usize, cpu: usize, e: *mut Inode, cap: usize) -> Plan can(Alloc) 
 pub fn step(id: usize, cpu: usize, key: Key) -> Plan can(Alloc, LockLevel <= 1) {
     if id == 0 { return decision(IDLE); }
     let limit = policy(id).pass;
-    return access::[Plan](id, key, true, |s, k| { return extract(id, cpu, node(trust(RawPtr) { (*s).find(k) }), limit); });
+    return access::[Plan](id, key, true, |s, k| { return extract(id, cpu, trust(RawPtr) { node((*s).find(k)) }, limit); });
 }
 fn eligible(e: *mut Inode, now: u64, expiry: u64, force: bool) -> bool {
     return trust(RawPtr) { !(*e).key.virtual_inode() && (*e).flight == 0 && !(*e).unlinked && !(*e).retry && (*e).changed()
@@ -160,7 +160,7 @@ fn select_plan(id: usize, cpu: usize, mount: u64, now: u64, expiry: u64, force: 
         let s = shard(id, add(id, SCAN, 1));
         let g = trust(RawPtr) { (*s).lock.write() };
         defer (move g).unlock();
-        defer publish(s);
+        defer { trust(RawPtr) { publish(s); } }
         var best = null_mut::[Inode]();
         var age = u64.MAX;
         var tick = u64.MAX;
@@ -176,7 +176,7 @@ fn select_plan(id: usize, cpu: usize, mount: u64, now: u64, expiry: u64, force: 
     }
     return decision(IDLE);
 }
-pub fn batch(id: usize, cpu: usize, mount: u64, now: u64, force: bool, out: *mut Plan, n: usize, bytes: usize) -> usize can(Alloc, LockLevel <= 1) {
+pub fn batch(id: usize, cpu: usize, mount: u64, now: u64, force: bool, out: *mut Plan, n: usize, bytes: usize) -> usize can(RawPtr, Alloc, LockLevel <= 1) {
     if id == 0 || n == 0 || !fits::[Plan](out as usize, n) || (!force && !any_dirty(id)) { return 0; }
     let pol = policy(id);
     let active = get(id, DIRTY) >= pol.background;
@@ -236,14 +236,14 @@ fn promote(p: usize, cpu: usize, e: *mut Inode, rows: Rows[Run], tick: u64) can(
         let b = retain(r.b);
         if b == 0 { continue; }
         let item = Clean { b: b, index: r.start / 65536, len: r.len, tick: tick, touched: AtomicU64.new(0) };
-        if !install(p, cpu, e, move item, false) { release(p, cpu, b); }
+        if !trust(RawPtr) { install(p, cpu, e, move item, false) } { release(p, cpu, b); }
     }
 }
 @repr(C)
 pub struct Completion { pub done: bool = false, pub committed: Size, pub generation: u64 = 0, pub grew: bool = false }
 fn complete_locked(id: usize, cpu: usize, s: *mut Shard, k: Key, token: usize, error: u32, allow: bool, reuse: bool) -> Completion can(Alloc) {
     let p = bank(id);
-    let snap = snapshot(token);
+    let snap = trust(RawPtr) { snapshot(token) };
     var result = Completion { committed: Size { ..default }, ..default };
     trust(RawPtr) {
         let tick = (*s).advance();

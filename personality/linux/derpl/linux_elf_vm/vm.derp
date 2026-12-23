@@ -28,6 +28,7 @@ fn joins(a: LevmArea, b: LevmArea) -> bool {
 
 // Half-open, page-aligned disjoint intervals indexed by start. The break owns
 // its entire reservation independently of how much has been committed.
+@derive(std.core.dispose.Dispose)
 pub linear struct Space {
     pub pid: u64, bounds: LevmBounds, current: u64, first_free: u64,
     areas: OrderedMap[u64, LevmArea],
@@ -37,10 +38,6 @@ impl Space {
         ensure(b.low >= 4096 && b.low < b.high && b.high <= TOP && aligned(b.low) && aligned(b.high), EINVAL);
         ensure(b.brk_base <= b.brk_limit && b.brk_limit <= TOP && aligned(b.brk_base) && aligned(b.brk_limit), EINVAL);
         return Ok(Space { pid: pid, bounds: b, current: b.brk_base, first_free: b.low, areas: OrderedMap::[u64, LevmArea].new(before) });
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Space { pid: _, bounds: _, current: _, first_free: _, areas } = move self;
-        (move areas).dispose();
     }
     pub fn brk(inout self, addr: u64) -> u64 {
         if addr != 0 && addr >= self.bounds.brk_base && addr <= self.bounds.brk_limit { self.current = addr; }

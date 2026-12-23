@@ -68,6 +68,7 @@ impl Window {
     }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct WindowSlot {
     id: u64, pub w: Window, pub controls: Vec[Control], pub panes: Vec[Layer], pub children: Vec[Layer],
     pub frozen: Vec[Layer],
@@ -89,13 +90,6 @@ impl WindowSlot {
         if self.w.managed != 0 { self.w.managed = 1; }
         self.w.current = false;
         self.controls.clear();
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let WindowSlot { id: _, w: _, controls, panes, children, frozen, split: _ } = move self;
-        (move controls).dispose();
-        (move panes).dispose();
-        (move children).dispose();
-        (move frozen).dispose();
     }
     fn copy(self) -> Result[WindowSlot, MemErr] can(Alloc) {
         let controls = try self.controls.clone();
@@ -125,13 +119,8 @@ pub struct Space { pub active: u8 = 1, pub count: u8 = 2 }
 pub struct Place { pub output: usize = 0, pub slot: u8 = 0 }
 impl Place { pub fn same(self, b: Place) -> bool { return self.output == b.output && self.slot == b.slot; } }
 pub struct Opening { pub place: Place, pub mode: u32 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Label { pub place: Place, pub wallpaper: bool, pub text: Vec[u8] }
-impl Label {
-    pub fn dispose(own self) can(Alloc) {
-        let Label { place: _, wallpaper: _, text } = move self;
-        (move text).dispose();
-    }
-}
 
 @repr(C)
 pub struct App {
@@ -148,15 +137,8 @@ pub struct App {
 
 @repr(C)
 pub struct Route { pub to: Place, pub group: u64 = 0, pub zone: u32 = 0 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Rule { pub source: Place, pub app: Vec[u8], pub directory: Vec[u8], pub media: Vec[u8], pub route: Route }
-impl Rule {
-    pub fn dispose(own self) can(Alloc) {
-        let Rule { source: _, app, directory, media, route: _ } = move self;
-        (move app).dispose();
-        (move directory).dispose();
-        (move media).dispose();
-    }
-}
 
 @repr(C)
 pub struct Popup {
@@ -202,13 +184,10 @@ impl Grab {
 
 @repr(C)
 pub struct Candidate { pub app: u64, pub window: u64 }
+@derive(std.core.dispose.Dispose)
 pub linear struct SwitchTransaction { pub order: Vec[Candidate], pub position: usize, pub origin: u64, pub preview: u64 }
 impl SwitchTransaction {
     pub fn empty() -> SwitchTransaction { return SwitchTransaction { order: Vec::[Candidate].new(), position: usize.MAX, origin: 0, preview: 0 }; }
-    pub fn dispose(own self) can(Alloc) {
-        let SwitchTransaction { order, position: _, origin: _, preview: _ } = move self;
-        (move order).dispose();
-    }
 }
 
 pub struct Keys {
@@ -432,6 +411,7 @@ impl Desktop {
     }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct DesktopOwner {
     id: u64, pub desk: Desktop, pub rules: LinearVec[Rule], pub keys: Keys, pub cycle: SwitchTransaction,
 }
@@ -441,10 +421,4 @@ impl DesktopOwner {
         return DesktopOwner { id: id, desk: move d, rules: LinearVec::[Rule].new(), keys: Keys { ..default }, cycle: SwitchTransaction.empty() };
     }
     pub fn key(self) -> u64 { return self.id; }
-    pub fn dispose(own self) can(Alloc) {
-        let DesktopOwner { id: _, desk, rules, keys: _, cycle } = move self;
-        (move desk).dispose();
-        (move rules).dispose();
-        (move cycle).dispose();
-    }
 }

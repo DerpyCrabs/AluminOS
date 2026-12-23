@@ -96,6 +96,7 @@ impl ControlMotion {
     fn active(self) -> bool { return self.primary.active || self.width.active || self.fading; }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Tree {
     pointer_pos: Option[Point], pointer_changed: bool, pub hovered: u64, pressed: bool,
     tracks: Vec[ControlMotion], epoch: Option[Instant], pub last: Option[Instant],
@@ -119,15 +120,6 @@ impl Tree {
             damage: Vec::[DamageRect].new(), full_damage: true, viewport: Size { width: 0.0, height: 0.0 }, scale: 1.0,
             window_focused: true, reveal_id: 0u64, focus: 0u64, capture: 0u64, scroll_grab: 0.0, drag: None, keyboard: false, revision: 0u64, depth: 0usize, open: 0usize,
             id_table: Vec::[u32].new(), id_count: 0usize }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Tree { pointer_pos: _, pointer_changed: _, hovered: _, pressed: _, tracks, epoch: _, last: _, elapsed: _, animating: _, reduced: _, nodes, bytes, editors, damage, full_damage: _, viewport: _, scale: _, window_focused: _, reveal_id: _, focus: _, capture: _, scroll_grab: _, drag: _, keyboard: _, revision: _, depth: _, open: _, id_table, id_count: _ } = move self;
-        (move tracks).dispose();
-        (move nodes).dispose();
-        (move bytes).dispose();
-        (move editors).dispose();
-        (move damage).dispose();
-        (move id_table).dispose();
-    }
     pub fn reset_interaction(inout self) can(Alloc) {
         self.pointer_pos = None;
         self.pointer_changed = false;

@@ -13,7 +13,7 @@ ensures(result.r.count == 0usize && result.r.used == 0usize && result.r.ier == 0
 }
 
 pub fn destroy(own u: Uart) {
-    let Uart { r: _, rx: _, tx: _ } = move u;
+    let Uart { .. } = move u;
 }
 
 pub fn space(u: Uart) -> usize

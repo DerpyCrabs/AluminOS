@@ -80,7 +80,7 @@ fn publish(own reservation: Reservation, trb: UsbTrb, base: u64, size: u32, inou
 fn update(inout live: Live, id: u64, pending: u32) {
     match move live {
         Live.Empty => {},
-        Live.Pending(ticket) => { let TransferTicket { pending: _, id: _ } = move ticket; },
+        Live.Pending(ticket) => { let TransferTicket { .. } = move ticket; },
     }
     if pending == 0 { live = Live.Empty; } else {
         let next = TransferTicket { pending: pending, id: id };

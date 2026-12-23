@@ -9,6 +9,7 @@ import gui_state.{ Gui, Atoms, WrcWindow, WrcCaret, WrcPump, WrcGraphics };
 import module_seh.{ Loader, WrcModule };
 import proc_env.{ Process, Routes, WrcHandle, WrcLaunch, WrcConsole };
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Runtime {
     pid: u32, dispatch: Dispatch, threads: Threads, memory: Memory, gui: Gui, loader: Loader, process: Process
 }
@@ -17,21 +18,13 @@ impl Runtime {
         return Runtime { pid: pid, dispatch: Dispatch.new(), threads: Threads.new(), memory: Memory.new(),
             gui: Gui.new(), loader: Loader.new(), process: Process.new(pid, parent) };
     }
-    pub fn dispose(own self) can(Alloc) {
-        let Runtime { pid: _, dispatch, threads, memory, gui, loader, process } = move self;
-        (move dispatch).dispose(); (move threads).dispose(); (move memory).dispose();
-        (move gui).dispose(); (move loader).dispose(); (move process).dispose();
-    }
 }
 
+@derive(std.core.dispose.Dispose)
 linear struct Pool { by_pid: Index, processes: LinearVec[Runtime], routes: Routes, sections: Sections, atoms: Atoms }
 impl Pool {
     fn new() -> Pool {
         return Pool { by_pid: Index.new(), processes: LinearVec::[Runtime].new(), routes: Routes.new(), sections: Sections.new(), atoms: Atoms.new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Pool { by_pid, processes, routes, sections, atoms } = move self;
-        (move by_pid).dispose(); (move processes).dispose(); (move routes).dispose(); (move sections).dispose(); (move atoms).dispose();
     }
     fn index(self, pid: u32) -> Option[usize] {
         let i = self.by_pid.get(pid as u64) ?? return None;

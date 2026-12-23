@@ -40,16 +40,13 @@ pub fn put(inout buf: Vec[u8], c: u8) -> Result[(), u32] can(Alloc) {
     try buf.push(c) else |e| return Err(OOM);
     return Ok(());
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Stream {
     pub bytes: Vec[u8],
     pub limit: usize,
 }
 impl Stream {
     pub fn new(limit: usize) -> Stream { return Stream { bytes: Vec::[u8].new(), limit: limit }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Stream { bytes, limit: _ } = move self;
-        (move bytes).dispose();
-    }
     pub fn emit(inout self, b: u8) -> Result[(), u32] can(Alloc) {
         if self.bytes.len() >= self.limit { return Err(LIMIT); }
         return put(inout self.bytes, b);
@@ -111,6 +108,7 @@ pub struct Entry {
     pub extra: Span,
     pub aux: Span,
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Archive {
     pub pool: Vec[u8],
     pub items: Vec[Entry],
@@ -120,11 +118,6 @@ pub linear struct Archive {
 }
 impl Archive {
     pub fn new() -> Archive { return Archive { pool: Vec::[u8].new(), items: Vec::[Entry].new(), steam: false, expected: 0, actual: 0 }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Archive { pool, items, steam: _, expected: _, actual: _ } = move self;
-        (move pool).dispose();
-        (move items).dispose();
-    }
     pub fn push(inout self, item: Entry) -> Result[(), u32] can(Alloc) {
         try self.items.push(item) else |e| return Err(OOM);
         return Ok(());

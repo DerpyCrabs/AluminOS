@@ -8,33 +8,20 @@ pub struct WrcModule {
     pub tls_index: u32 = 0xffffffff, pub init_done: bool = false
 }
 
+@derive(std.core.dispose.Dispose)
 linear struct Image { info: WrcModule, name: Vec[u8], path: Vec[u8] }
-impl Image {
-    pub fn dispose(own self) can(Alloc) {
-        let Image { info: _, name, path } = move self;
-        (move name).dispose(); (move path).dispose();
-    }
-}
 
 struct Handler { id: u64, callback: u64, continuation: bool }
+@derive(std.core.dispose.Dispose)
 linear struct Frame { teb: u64, rsp: u64, context: Vec[u8] }
-impl Frame {
-    pub fn dispose(own self) can(Alloc) {
-        let Frame { teb: _, rsp: _, context } = move self;
-        (move context).dispose();
-    }
-}
 
 fn word(b: Slice[u8], at: usize) -> u64 {
     return (b[at] as u64) | ((b[at + 1] as u64) << 8) | ((b[at + 2] as u64) << 16) | ((b[at + 3] as u64) << 24);
 }
 
+@derive(std.core.dispose.Dispose)
 linear struct Functions { address: u64, base: u64, entries: Vec[u8] }
 impl Functions {
-    pub fn dispose(own self) can(Alloc) {
-        let Functions { address: _, base: _, entries } = move self;
-        (move entries).dispose();
-    }
     fn lookup(self, pc: u64) -> u64 {
         if pc < self.base { return 0; }
         let rva = pc - self.base;
@@ -51,6 +38,7 @@ impl Functions {
     }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Loader {
     images: LinearVec[Image], dynamic: LinearVec[Functions], handlers: Vec[Handler],
     frames: LinearVec[Frame], last: u64, filter: u64
@@ -60,10 +48,6 @@ impl Loader {
     pub fn new() -> Loader {
         return Loader { images: LinearVec::[Image].new(), dynamic: LinearVec::[Functions].new(),
             handlers: Vec::[Handler].new(), frames: LinearVec::[Frame].new(), last: 0, filter: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Loader { images, dynamic, handlers, frames, last: _, filter: _ } = move self;
-        (move images).dispose(); (move dynamic).dispose(); (move handlers).dispose(); (move frames).dispose();
     }
     fn image(self, base: u64) -> Option[usize] {
         for i in 0usize..self.images.len() { if self.images.at[i].info.base == base { return Some(i); } }

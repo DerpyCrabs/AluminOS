@@ -1,0 +1,145 @@
+import ports.{ Packet, PendingIo, EMPTY, create, destroy, reserve, publish, rollback, dequeue };
+import std.alloc.model.{ Model, Limits, explore, replay };
+import std.alloc.vec.{ Vec };
+import std.core.storage.{ MemErr };
+
+// Schedule the status writer independently of the thread closing the handle.
+// The old and replacement ports have the same ID but different wake handles.
+enum Op { Reserve, Close, Reopen, Publish, Rollback, LatePublish, LateRollback, Dequeue }
+enum Phase { First, Closed, Replacement }
+struct State {
+    phase: Phase = Phase.First,
+    current: bool = false,
+    late: bool = false,
+    queued: bool = false,
+    stolen: bool = false,
+}
+
+struct PortModel { check_generation: bool }
+impl Model[State, Op] for PortModel {
+    fn init(self) -> State { return State { ..default }; }
+
+    fn actions(self, s: State, inout out: Vec[Op]) -> Result[(), MemErr] can(Alloc) {
+        if s.phase == Phase.First { try out.push(Op.Close); }
+        if s.phase == Phase.Closed { try out.push(Op.Reopen); }
+        if s.phase != Phase.Closed && !s.current && !s.queued { try out.push(Op.Reserve); }
+        if s.current {
+            try out.push(Op.Publish);
+            try out.push(Op.Rollback);
+        }
+        if s.late {
+            try out.push(Op.LatePublish);
+            try out.push(Op.LateRollback);
+        }
+        if s.queued { try out.push(Op.Dequeue); }
+        return Ok(());
+    }
+
+    fn step(self, s: State, op: Op) -> State {
+        var next = s;
+        match op {
+            Op.Reserve => next.current = true,
+            Op.Close => next = State { phase: Phase.Closed, late: s.current, ..default },
+            Op.Reopen => next.phase = Phase.Replacement,
+            Op.Publish => { next.current = false; next.queued = true; }
+            Op.Rollback => next.current = false,
+            Op.LatePublish | Op.LateRollback => {
+                next.late = false;
+                next.stolen = !self.check_generation && s.current;
+            }
+            Op.Dequeue => next.queued = false,
+        }
+        return next;
+    }
+
+    fn check(self, s: State) -> bool { return !s.stolen; }
+    fn state_hash(self, s: State) -> u64 {
+        let tag = match s.phase { Phase.First => 0u64, Phase.Closed => 1u64, Phase.Replacement => 2u64 };
+        return tag * 16u64 + (if s.current { 8u64 } else { 0u64 }) + (if s.late { 4u64 } else { 0u64 })
+        + (if s.queued { 2u64 } else { 0u64 }) + (if s.stolen { 1u64 } else { 0u64 });
+    }
+    fn state_eq(self, a: State, b: State) -> bool {
+        return a.phase == b.phase && a.current == b.current && a.late == b.late &&
+        a.queued == b.queued && a.stolen == b.stolen;
+    }
+}
+
+const ID: u64 = 0x50001u64;
+linear struct Run {
+    state: State,
+    current: Option[PendingIo],
+    late: Option[PendingIo],
+}
+
+impl Run {
+    fn finish(own self) can(LockLevel <= 2) {
+        let Run { state, current, late } = move self;
+        if let Some(io) = move current { rollback(move io); }
+        if let Some(io) = move late { rollback(move io); }
+        if state.phase != Phase.Closed { let _ = destroy(ID); }
+    }
+
+    pub fn apply(inout self, op: Op) -> Result[(), u32] can(LockLevel <= 2) {
+        let live = if self.state.phase == Phase.First { 1u64 } else { 2u64 };
+        match op {
+            Op.Reserve => {
+                let ticket = try reserve(ID);
+                if let Some(old) = replace(inout self.current, Some(move ticket)) {
+                    rollback(move old);
+                    return Err(1u32);
+                }
+            }
+            Op.Close => {
+                ensure(destroy(ID) == 0u32, 2u32);
+                let pending = replace(inout self.current, None);
+                if let Some(old) = replace(inout self.late, move pending) { rollback(move old); return Err(3u32); }
+            }
+            Op.Reopen => { ensure(create(ID, 2u64) == 0u32, 4u32); }
+            Op.Publish | Op.LatePublish | Op.Rollback | Op.LateRollback => {
+                let stale = op == Op.LatePublish || op == Op.LateRollback;
+                let ticket = if stale { replace(inout self.late, None) } else { replace(inout self.current, None) };
+                let Some(io) = move ticket else { return Err(5u32); };
+                if op == Op.Rollback || op == Op.LateRollback { rollback(move io); }
+                else {
+                    let pkt = Packet { key: if stale { 1u64 } else { live }, ..default };
+                    let wake = try publish(move io, Some(pkt)) else |rejected| {
+                        rollback(move rejected);
+                        return Err(6u32);
+                    };
+                    ensure(wake == (if stale { 0u64 } else { live }), 7u32);
+                }
+            }
+            Op.Dequeue => {
+                var pkt = Packet { ..default };
+                var wake = 0u64;
+                ensure(dequeue(ID, inout pkt, inout wake) == 0u32 && pkt.key == live && wake == 0u64, 8u32);
+                ensure(dequeue(ID, inout pkt, inout wake) == EMPTY, 9u32);
+            }
+        }
+        let model = PortModel { check_generation: true };
+        self.state = model.step(self.state, op);
+        return Ok(());
+    }
+}
+
+@test
+fn iocp_replay_after_close_and_id_reuse() can(Alloc, Panic, LockLevel <= 2) {
+    let limits = Limits.new(64usize, 12usize, 512usize);
+    let checked = explore::[PortModel, State, Op](limits, PortModel { check_generation: true });
+    defer (move checked).dispose();
+    assert(checked.is_exhaustive());
+    let broken = explore::[PortModel, State, Op](limits, PortModel { check_generation: false });
+    defer (move broken).dispose();
+    assert(broken.is_counterexample() && broken.path().len() == 5usize);
+    let trace = broken.path();
+    assert(trace[0] == Op.Reserve && trace[1] == Op.Close && trace[2] == Op.Reopen);
+    assert(trace[3] == Op.Reserve && trace[4] == Op.LatePublish);
+    for late in [Op.LatePublish, Op.LateRollback] {
+        assert(create(ID, 1u64) == 0u32);
+        var run = Run { state: State { ..default }, current: None, late: None };
+        defer (move run).finish();
+        let steps = [trace[0], trace[1], trace[2], trace[3], late, Op.Publish, Op.Dequeue, Op.Reserve, Op.Rollback];
+        let result = replay::[Run, Op, u32](inout run, steps[..]);
+        assert(result == Ok(steps.len()));
+    }
+}

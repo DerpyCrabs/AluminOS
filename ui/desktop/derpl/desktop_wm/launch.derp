@@ -11,7 +11,7 @@ import windows.{ minimize, opening, scale, set_bounds, show, workspace };
 @repr(C)
 pub struct Bytes { pub ptr: *u8, pub len: usize }
 impl Bytes {
-    pub fn get(self) -> Option[Slice[u8]] { return input::[u8](self.ptr, self.len); }
+    pub fn get(self) -> Option[Slice[u8]] { return trust(RawPtr) { input::[u8](self.ptr, self.len) }; }
     fn absent(self) -> bool { return (self.ptr as usize) == 0; }
 }
 

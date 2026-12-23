@@ -144,7 +144,7 @@ pub fn retire(ticket: u64) -> bool can(LockLevel <= 1) {
                         slot = Slot.Running(move l);
                         return false;
                     }
-                    let InflightDelivery { ticket: _, ordinal: _, stopped: _ } = move l;
+                    let InflightDelivery { .. } = move l;
                     slot = Slot.Idle;
                     return true;
                 },

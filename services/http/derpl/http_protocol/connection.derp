@@ -28,6 +28,7 @@ fn fresh(keys: Slice[u32]) -> Result[u32, u32] {
 }
 // A live owner buffers complete masked frames. A priority control can
 // overtake a frame only before its first byte has been written.
+@derive(std.core.dispose.Dispose)
 pub linear struct Connection {
     decoder: Decoder, phase: u32, limit: usize, budget: usize, retained: usize,
     timeout: usize, due: usize, queue: LinearVec[StrBuf], offset: usize,
@@ -38,14 +39,6 @@ impl Connection {
         let decoder = try Decoder.new(limit, key.len() != 0, key, lengths, names);
         return Ok(Connection { decoder: move decoder, phase: RAW, limit: limit, budget: 0, retained: 0, timeout: 0, due: 0,
                 queue: LinearVec::[StrBuf].new(), offset: 0, priority: StrBuf.new(), deferred: StrBuf.new(), active: StrBuf.new(), peer: false, error: 0, secure: false });
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Connection { decoder, phase: _, limit: _, budget: _, retained: _, timeout: _, due: _, queue, offset: _, priority, deferred, active, peer: _, error: _, secure: _ } = move self;
-        (move decoder).dispose();
-        (move queue).dispose();
-        (move priority).dispose();
-        (move deferred).dispose();
-        (move active).dispose();
     }
     pub fn begin(inout self, path: Slice[u8], authority: Slice[u8], origin_value: Slice[u8], with_origin: bool, fields: Slice[Field], data: Slice[u8], secure: bool, budget: usize, timeout: usize, now: usize) -> Reply can(Alloc) {
         if self.phase != RAW || timeout == 0 { return fail(BAD_HANDSHAKE); }

@@ -45,13 +45,10 @@ pub fn compare(a: Slice[u8], b: Slice[u8], insensitive: bool) -> i32 {
 
 // Sorted keys for process, API and address lookups. Callers admit each key once.
 struct Pair { k: u64, v: u64 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Index { entries: Vec[Pair] }
 impl Index {
     pub fn new() -> Index { return Index { entries: Vec::[Pair].new() }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Index { entries } = move self;
-        (move entries).dispose();
-    }
     fn position(self, k: u64) -> usize {
         var lo = 0usize;
         var hi = self.entries.len();

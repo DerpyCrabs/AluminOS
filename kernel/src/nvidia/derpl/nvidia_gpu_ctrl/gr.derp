@@ -23,14 +23,14 @@ pub linear struct Submission { serial: u32, end: u64, time: Timer, fenced: bool 
 enum Pending { Empty, Staged(Submission), Live(Submission) }
 struct Device { generation: u64, channels: [Channel; 2], pending: [Pending; 64] }
 fn dispose_item(own p: Submission) {
-    let Submission { serial: _, end: _, time: _, fenced: _ } = move p;
+    let Submission { .. } = move p;
 }
 fn discard(own p: Pending) {
     match move p { Pending.Empty => {}, Pending.Staged(s) => { dispose_item(move s); }, Pending.Live(s) => { dispose_item(move s); }, }
 }
 impl Device {
     pub fn dispose(own self) {
-        let Device { generation: _, channels: _, pending } = move self;
+        let Device { pending, .. } = move self;
         for p in move pending { discard(move p); }
     }
 }

@@ -23,6 +23,7 @@ impl DirtyFlags {
     pub fn clear(inout self) { self.bits = DIRTY_NONE; }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct SignalStore {
     versions: Vec[u64],
     slot_flags: Vec[u32],
@@ -38,12 +39,6 @@ impl SignalStore {
             generation: 1u64,
             dirty: DirtyFlags.none(),
         };
-    }
-
-    pub fn dispose(own self) can(Alloc) {
-        let SignalStore { versions, slot_flags, generation: _, dirty: _ } = move self;
-        (move versions).dispose();
-        (move slot_flags).dispose();
     }
 
     pub fn generation(self) -> u64 { return self.generation; }

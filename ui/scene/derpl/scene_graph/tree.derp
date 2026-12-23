@@ -20,16 +20,13 @@ pub fn absent() -> Entry { return Entry { node: group(), ..default }; }
 
 // Sorted live IDs give logarithmic lookup. Sibling links are IDs, so vector
 // growth and compaction never invalidate ordering or a held presentation.
+@derive(std.core.dispose.Dispose)
 pub linear struct SceneOwner {
     pub handle: u64, next: u64, pub first: u64, last: u64, pub entries: Vec[Entry],
 }
 impl SceneOwner {
     pub fn new(handle: u64) -> SceneOwner {
         return SceneOwner { handle: handle, next: 0, first: NONE, last: NONE, entries: Vec::[Entry].new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let SceneOwner { handle: _, next: _, first: _, last: _, entries } = move self;
-        (move entries).dispose();
     }
     pub fn destroy(own self, inout assets: Assets) can(Alloc) {
         for i in 0usize..self.entries.len() {

@@ -35,10 +35,10 @@ struct Session {
 
 impl Session {
     pub fn dispose(own self) requires(self.serial == 0u64) {
-        let Session { slots, surfaces: _, z: _, tracks: _, seat: _, serial: _, sequence: _, stopping: _ } = move self;
+        let Session { slots, .. } = move self;
         for slot in move slots {
             if let Slot.Live(lease) = move slot {
-                let SurfaceLease { handle: _, owner: _ } = move lease;
+                let SurfaceLease { .. } = move lease;
             }
         }
     }
@@ -153,7 +153,7 @@ requires(i < N) {
     match move slot {
         Slot.Empty => { slot = Slot.Empty; return false; },
         Slot.Live(w) => {
-            let SurfaceLease { handle: _, owner: _ } = move w;
+            let SurfaceLease { .. } = move w;
             slot = Slot.Empty;
         },
     }

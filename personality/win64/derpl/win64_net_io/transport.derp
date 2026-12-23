@@ -44,7 +44,7 @@ impl Registry {
     // The SDK requires dispose on IrqLinearOrderedMutex payloads. Static storage
     // lives for the kernel lifetime and can only be destroyed when drained.
     pub fn dispose(own self) can(Panic) {
-        let Registry { next: _, cursor: _, entries } = move self;
+        let Registry { entries, .. } = move self;
         for slot in move entries {
             match move slot { Cell.Live(live) => panic("live transport"), Cell.Empty => {} }
         }

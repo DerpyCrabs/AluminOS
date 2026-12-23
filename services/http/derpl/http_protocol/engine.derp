@@ -12,6 +12,7 @@ const FAILED: u32 = 7u32;
 struct Entry { key: usize, request: usize, streamed: bool }
 // Entries remain owned until terminal publication. Discarding this owner
 // never destroys the separate worker ledger.
+@derive(std.core.dispose.Dispose)
 pub linear struct Engine {
     entries: Vec[Entry], pending: Vec[Record], first: usize,
     failed: bool, retries: usize, failures: usize, clock: usize,
@@ -19,11 +20,6 @@ pub linear struct Engine {
 impl Engine {
     pub fn new() -> Engine {
         return Engine { entries: Vec::[Entry].new(), pending: Vec::[Record].new(), first: 0, failed: false, retries: 0, failures: 0, clock: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Engine { entries, pending, first: _, failed: _, retries: _, failures: _, clock: _ } = move self;
-        (move entries).dispose();
-        (move pending).dispose();
     }
     fn poison(inout self, e: u32) -> Reply { self.failed = true; return fail(e); }
     fn index(self, key: usize) -> usize {

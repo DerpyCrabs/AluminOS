@@ -58,6 +58,7 @@ fn separator(b: u8) -> bool {
     return b == 47u8 || b == 32u8 || (b >= 9u8 && b <= 13u8);
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct SearchFields {
     pub name: StrBuf,
     secondary: StrBuf,
@@ -65,11 +66,6 @@ pub linear struct SearchFields {
 impl SearchFields {
     pub fn new() -> SearchFields {
         return SearchFields { name: StrBuf.new(), secondary: StrBuf.new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let SearchFields { name, secondary } = move self;
-        (move name).dispose();
-        (move secondary).dispose();
     }
     pub fn add(inout self, field: Slice[u8]) can(Alloc, Ffi) {
         if field.len() == 0usize { return; }

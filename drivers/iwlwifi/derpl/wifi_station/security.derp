@@ -23,7 +23,7 @@ struct Vault {
 fn retire(own slot: Slot) {
     match move slot {
         Slot.Empty => {},
-        Slot.Live(key) => { let KeyGeneration { serial: _, index: _, last: _ } = move key; },
+        Slot.Live(key) => { let KeyGeneration { .. } = move key; },
     }
 }
 

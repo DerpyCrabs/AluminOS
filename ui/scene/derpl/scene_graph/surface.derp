@@ -49,11 +49,11 @@ pub fn fits[T](p: usize, n: usize) -> bool {
     let size = size_of::[T]();
     return n == 0 || (p != 0 && p % align_of::[T]() == 0 && n <= (isize.MAX as usize) / size && n <= (usize.MAX - p) / size);
 }
-pub fn input[T](p: *T, n: usize) -> Option[Slice[T]] {
+pub fn input[T](p: *T, n: usize) -> Option[Slice[T]] can(RawPtr) {
     if !fits::[T](p as usize, n) { return None; }
     return trust(RawPtr) { Some(slice_from_raw(p, n)) };
 }
-pub fn output[T](p: *mut T, n: usize) -> Option[MutSlice[T]] {
+pub fn output[T](p: *mut T, n: usize) -> Option[MutSlice[T]] can(RawPtr) {
     if !fits::[T](p as usize, n) { return None; }
     return trust(RawPtr) { Some(mut_slice_from_raw(p, n)) };
 }
@@ -104,37 +104,22 @@ struct Pool { id: u64, capacity: usize, count: usize, next: u64, serial: u64 }
 // Exclusive construction proves premultiplication. Mapping a mutable span
 // revokes both facts until the next complete render or successful publication.
 pub struct Proof { pub validated: bool = false, pub opaque: bool = false }
+@derive(std.core.dispose.Dispose)
 linear struct Storage {
     pool: u64, surface: u64, readers: usize, image: Image, pixels: Vec[u8], proof: Proof,
-}
-impl Storage {
-    pub fn dispose(own self) can(Alloc) {
-        let Storage { pool: _, surface: _, readers: _, image: _, proof: _, pixels } = move self;
-        (move pixels).dispose();
-    }
 }
 @repr(C)
 pub struct Placement { pub image: u64, pub x: i32 = 0, pub y: i32 = 0 }
 pub struct Leaf { pub image: Image, pub x: i32 = 0, pub y: i32 = 0 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Batch {
     id: u64, external: bool, refs: usize, pub kind: u32, pub leaves: Vec[Leaf],
 }
-impl Batch {
-    pub fn dispose(own self) can(Alloc) {
-        let Batch { id: _, external: _, refs: _, kind: _, leaves } = move self;
-        (move leaves).dispose();
-    }
-}
+@derive(std.core.dispose.Dispose)
 pub linear struct Assets { pools: Vec[Pool], storage: LinearVec[Storage], pub batches: LinearVec[Batch] }
 impl Assets {
     pub fn new() -> Assets {
         return Assets { pools: Vec::[Pool].new(), storage: LinearVec::[Storage].new(), batches: LinearVec::[Batch].new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Assets { pools, storage, batches } = move self;
-        (move pools).dispose();
-        (move storage).dispose();
-        (move batches).dispose();
     }
     pub fn empty(self) -> bool { return self.pools.is_empty() && self.storage.is_empty() && self.batches.is_empty(); }
     pub fn create(inout self, capacity: usize) -> Issued can(Alloc) {

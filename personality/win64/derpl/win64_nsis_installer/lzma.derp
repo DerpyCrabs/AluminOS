@@ -24,7 +24,7 @@ struct Range {
 }
 impl Range {
     pub fn dispose(own self) can(Alloc) {
-        let Range { pos: _, width: _, code: _, eof: _, model } = move self;
+        let Range { model, .. } = move self;
         (move model).dispose();
     }
     fn normalize(inout self, s: Slice[u8]) {

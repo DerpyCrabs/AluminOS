@@ -30,13 +30,8 @@ pub fn webp_rgba(data: Slice[u8], dst: MutSlice[u8]) -> Result[Dimensions, Image
 
 // Tightly packed, straight-alpha RGBA8. Owned decodes cap pixel storage
 // at 256 MiB before allocating. JPEG ignores alpha and decodes opaque.
+@derive(std.core.dispose.Dispose)
 pub linear struct Image { pub width: u32, pub height: u32, pub pixels: Vec[u8] }
-impl Image {
-    pub fn dispose(own self) can(Alloc) {
-        let Image { width: _, height: _, pixels } = move self;
-        (move pixels).dispose();
-    }
-}
 
 const MAX_BYTES: usize = 268435456usize;
 fn packed_size(w: u32, h: u32, channels: usize) -> Result[usize, ImageErr] {

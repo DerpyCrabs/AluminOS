@@ -32,7 +32,7 @@ enum Slot { Empty, Writing(Reservation), Pending(Reservation), Failed(Reservatio
 struct Ring { put: u32 = 0, last: u32 = u32.MAX, stamp: u64 = 0 }
 struct Display { serial: u64, rings: [Ring; 33], slots: [Slot; 33] }
 
-fn release(own item: Reservation) { let Reservation { ticket: _, next: _, offset: _, mode: _, begun: _, time: _ } = move item; }
+fn release(own item: Reservation) { let Reservation { .. } = move item; }
 fn clear(own slot: Slot) {
     match move slot {
         Slot.Empty => {}, Slot.Writing(a) => { release(move a); }, Slot.Pending(a) => { release(move a); }, Slot.Failed(a) => { release(move a); },
@@ -40,7 +40,7 @@ fn clear(own slot: Slot) {
 }
 impl Display {
     pub fn dispose(own self) {
-        let Display { serial: _, rings: _, slots } = move self;
+        let Display { slots, .. } = move self;
         for slot in move slots { clear(move slot); }
     }
 }

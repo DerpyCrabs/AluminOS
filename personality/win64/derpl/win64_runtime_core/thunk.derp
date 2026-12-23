@@ -8,17 +8,13 @@ pub struct WrcThunk {
     pub target: u64 = 0, pub stub: u64 = 0
 }
 
+@derive(std.core.dispose.Dispose)
 linear struct Entry { record: WrcThunk, name: Vec[u8] }
-impl Entry {
-    pub fn dispose(own self) can(Alloc) {
-        let Entry { record: _, name } = move self;
-        (move name).dispose();
-    }
-}
 
 fn key(dll: u32, n: u32) -> u64 { return ((dll as u64) << 32) | (n as u64); }
 fn miss() -> WrcThunk { return WrcThunk { ..default }; }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Dispatch {
     base: u64, stride: u64, limit: u32, slots: LinearVec[Entry], names: Vec[usize],
     ids: Index, targets: Index, ordinals: Index, aliases: Index
@@ -28,11 +24,6 @@ impl Dispatch {
     pub fn new() -> Dispatch {
         return Dispatch { base: 0, stride: 0, limit: 0, slots: LinearVec::[Entry].new(), names: Vec::[usize].new(),
             ids: Index.new(), targets: Index.new(), ordinals: Index.new(), aliases: Index.new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Dispatch { base: _, stride: _, limit: _, slots, names, ids, targets, ordinals, aliases } = move self;
-        (move slots).dispose(); (move names).dispose(); (move ids).dispose(); (move targets).dispose();
-        (move ordinals).dispose(); (move aliases).dispose();
     }
     pub fn gate(inout self, dll: u32, base: u64, target: u64, ordinal: u32, name: Slice[u8]) -> u64 can(Alloc) {
         if self.base == 0 && !self.thunk_init(base + 4096, 8, 3584) { return 0; }

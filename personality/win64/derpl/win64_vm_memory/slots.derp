@@ -16,16 +16,13 @@ pub struct SlabOps {
     pub free: fn(u64, u64) -> SlotUpdate,
 }
 struct Owner { id: u64, base: u64, low: u64, high: u64, slices: [u64; 8] }
+@derive(std.core.dispose.Dispose)
 linear struct Page {
     id: u64, owner: u64, start: u64, head: u64, width: u64, capacity: usize, slots: Vec[u32], free: u32,
 }
 const END: u32 = 0x7fffffff;
 const FREE: u32 = 0x80000000;
 impl Page {
-    pub fn dispose(own self) can(Alloc) {
-        let Page { id: _, owner: _, start: _, head: _, width: _, capacity: _, slots, free: _ } = move self;
-        (move slots).dispose();
-    }
     fn allocate(inout self, ops: SlabOps, n: u64) -> u64 can(Alloc) {
         let fresh = self.free == END;
         let i = if fresh { self.slots.len() } else { self.free as usize };
@@ -45,16 +42,13 @@ impl Page {
         return addr;
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Slabs {
     ops: Option[SlabOps], epoch: u64, owners: Vec[Owner], pages: LinearVec[Page], pub teb: u64,
 }
 impl Slabs {
     pub fn new() -> Slabs {
         return Slabs { ops: None, epoch: 0, owners: Vec::[Owner].new(), pages: LinearVec::[Page].new(), teb: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Slabs { ops: _, epoch: _, owners, pages, teb: _ } = move self;
-        (move owners).dispose(); (move pages).dispose();
     }
     pub fn bind(inout self, ops: SlabOps) -> Reply {
         if self.owners.len() != 0 { return fail(BUSY); }

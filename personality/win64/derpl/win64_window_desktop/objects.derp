@@ -46,28 +46,20 @@ pub fn service_name(pid: u32, handle: u64, out: MutSlice[u8]) -> usize {
     n += hex(handle, name.as_mut_slice()[n..]);
     return copy_name(name[..n], out);
 }
+@derive(std.core.dispose.Dispose)
 linear struct Entry { id: u64, name: Vec[u8], acl: Vec[u8] }
 
 impl Entry {
     pub fn update(inout self, acl: Slice[u8]) -> bool can(Alloc) { return assign(inout self.acl, acl); }
 
-    pub fn dispose(own self) can(Alloc) {
-        let Entry { id: _, name, acl } = move self;
-        (move name).dispose();
-        (move acl).dispose();
-    }
 }
 
 // Entries follow the object ID shared by all open handles, including inherited handles.
+@derive(std.core.dispose.Dispose)
 pub linear struct Objects { items: LinearVec[Entry] }
 
 impl Objects {
     pub fn new() -> Objects { return Objects { items: LinearVec::[Entry].new() }; }
-
-    pub fn dispose(own self) can(Alloc) {
-        let Objects { items } = move self;
-        (move items).dispose();
-    }
 
     fn index(self, id: u64) -> Option[usize] {
         for i in 0usize..self.items.len() {

@@ -15,10 +15,10 @@ fn device(depth: usize) -> Device {
 }
 fn client(n: u64) -> Client { return Client { token: n, session: 11, file: n, inode: n as u32 }; }
 fn read(id: u64, sector: u64) -> Request { return Request { lane: id, kind: READ, sector: sector, sectors: 1, data: empty(), ..default }; }
-fn end_batch(h: *mut u8) can(Alloc, Panic) {
+fn end_batch(h: *mut u8) can(RawPtr, Alloc, Panic) {
     let r = e4m_next(h, OK); assert(r.kind == 0 && r.error == OK); assert(e4m_commit(h, OK) == OK);
 }
-fn complete(h: *mut u8, sector: u64, id: u64) can(Alloc, Panic) {
+fn complete(h: *mut u8, sector: u64, id: u64) can(RawPtr, Alloc, Panic) {
     let buf = [17u8; 512];
     var done = read(0, sector); done.data = bytes(buf);
     let route = e4m_complete(h, done);
@@ -28,7 +28,7 @@ fn complete(h: *mut u8, sector: u64, id: u64) can(Alloc, Panic) {
     e4m_release(r.data);
 }
 @test
-fn round_robin_and_reverse_completion() can(Alloc, Panic) {
+fn round_robin_and_reverse_completion() can(RawPtr, Alloc, Panic) {
     let h = e4m_mux_new(device(2)); defer e4m_mux_destroy(h);
     let a = e4m_open(h, client(1), false); let b = e4m_open(h, client(2), false); let c = e4m_open(h, client(3), false);
     assert(a.id != 0 && a.depth == 2);
@@ -42,7 +42,7 @@ fn round_robin_and_reverse_completion() can(Alloc, Panic) {
     assert(e4m_mux_state(h, client(2)).release);
 }
 @test
-fn admission_limits_and_instance_isolation() can(Alloc, Panic) {
+fn admission_limits_and_instance_isolation() can(RawPtr, Alloc, Panic) {
     let h = e4m_mux_new(device(128)); defer e4m_mux_destroy(h);
     let b = e4m_mux_new(device(1)); defer e4m_mux_destroy(b);
     let fg = e4m_open(h, client(0), true); assert(fg.depth == 64);
@@ -59,7 +59,7 @@ fn admission_limits_and_instance_isolation() can(Alloc, Panic) {
     assert(e4m_close(b, x.id) == OK && e4m_close(b, x.id) == STATE);
 }
 @test
-fn blocked_demand_and_cancelled_dma() can(Alloc, Panic) {
+fn blocked_demand_and_cancelled_dma() can(RawPtr, Alloc, Panic) {
     for depth in [4usize, 16usize] {
         let h = e4m_mux_new(device(depth));
         let a = e4m_open(h, client(2), false);
@@ -86,7 +86,7 @@ fn blocked_demand_and_cancelled_dma() can(Alloc, Panic) {
     }
 }
 @test
-fn foreground_flush_conflicts_and_copy() can(Alloc, Panic) {
+fn foreground_flush_conflicts_and_copy() can(RawPtr, Alloc, Panic) {
     let h = e4m_mux_new(device(4)); defer e4m_mux_destroy(h);
     let fg = e4m_open(h, client(0), true);
     var buf = [31u8; 512];
@@ -107,7 +107,7 @@ fn foreground_flush_conflicts_and_copy() can(Alloc, Panic) {
     assert(e4m_close(h, fg.id) == STATE && e4m_mux_state(h, client(0)).error == STATE);
 }
 @test
-fn metadata_fifo_busy_and_failure_rules() can(Alloc, Panic) {
+fn metadata_fifo_busy_and_failure_rules() can(RawPtr, Alloc, Panic) {
     let h = e4m_mux_new(device(4)); defer e4m_mux_destroy(h);
     for s in 1u64..10u64 { assert(e4m_enqueue(h, read(0, s)) == OK); }
     assert(e4m_enqueue(h, read(0, 4)) == BUSY);
@@ -128,7 +128,7 @@ fn metadata_fifo_busy_and_failure_rules() can(Alloc, Panic) {
     e4m_fail(h, 99); assert(e4m_next(h, OK).error == CORRUPT);
 }
 @test
-fn overlay_fast_read_and_cross_block_patch() can(Alloc, Panic) {
+fn overlay_fast_read_and_cross_block_patch() can(RawPtr, Alloc, Panic) {
     let h = e4m_mux_new(device(4)); defer e4m_mux_destroy(h);
     let a = e4m_open(h, client(1), false);
     let first = [17u8; 4096]; let last = [31u8; 4096];
@@ -145,7 +145,7 @@ fn overlay_fast_read_and_cross_block_patch() can(Alloc, Panic) {
     assert(e4m_overlay(h, 0, empty()) == OK);
 }
 @test
-fn ticket_fifo_and_single_use() can(Alloc, Panic, LockLevel <= 1) {
+fn ticket_fifo_and_single_use() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let a = e4m_mail_new(); let b = e4m_mail_new();
     var msg = blank(); msg.payload = 123;
     let first = e4m_mail(a, SUBMIT, msg, 64).msg;
@@ -171,7 +171,7 @@ fn ticket_fifo_and_single_use() can(Alloc, Panic, LockLevel <= 1) {
     assert(e4m_mail_state(a, 0).reserved == 0 && e4m_mail_destroy(a) && e4m_mail_destroy(b));
 }
 @test
-fn capacity_and_worker_handoff() can(Alloc, Panic, LockLevel <= 1) {
+fn capacity_and_worker_handoff() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let a = e4m_mail_new(); let w = e4m_worker_new(0);
     assert(e4m_worker_new(1) as usize == 0);
     let first = e4m_mail(a, SUBMIT, blank(), MAX_PAYLOAD_BYTES);
@@ -198,7 +198,7 @@ fn capacity_and_worker_handoff() can(Alloc, Panic, LockLevel <= 1) {
     assert(e4m_mail_destroy(a) && e4m_worker_destroy(w));
 }
 @test
-fn internal_work_and_admission_errors() can(Alloc, Panic) {
+fn internal_work_and_admission_errors() can(RawPtr, Alloc, Panic) {
     let w = e4m_worker_new(0);
     let k = Key { owner: 2, sequence: 7 };
     assert(e4m_worker(w, INTERNAL, k, blank()).status == OK);
@@ -230,7 +230,7 @@ fn canonical_absolute_and_relative_names() can(Panic) {
     let long = [120u8; 256]; assert(e4m_path(bytes(long), true).error != OK);
 }
 @test
-fn authority_and_targeted_invalidation() can(Alloc, Panic) {
+fn authority_and_targeted_invalidation() can(RawPtr, Alloc, Panic) {
     let c = e4m_cache_new(); defer e4m_cache_destroy(c);
     e4m_remember_inode(c, 2, bytes("dir")); e4m_remember_inode(c, 7, bytes("file"));
     assert(e4m_inode(c, 7, true).inode.len == 0);
@@ -246,7 +246,7 @@ fn authority_and_targeted_invalidation() can(Alloc, Panic) {
     e4m_invalidate(c, 2, empty(), true); assert(!e4m_lookup(c, 2, bytes("bar")).found);
 }
 @test
-fn independent_fifo_and_reused_keys() can(Alloc, Panic) {
+fn independent_fifo_and_reused_keys() can(RawPtr, Alloc, Panic) {
     let c = e4m_cache_new(); defer e4m_cache_destroy(c);
     e4m_insert(c, 3, bytes("key"), 0, false); e4m_invalidate(c, 3, bytes("key"), false);
     for i in 0u32..4097u32 {
@@ -257,7 +257,7 @@ fn independent_fifo_and_reused_keys() can(Alloc, Panic) {
     e4m_cache_clear(c); assert(!e4m_lookup(c, 0, bytes("key")).found);
 }
 @test
-fn deferred_groups_and_rollback_prefix() can(Alloc, Panic) {
+fn deferred_groups_and_rollback_prefix() can(RawPtr, Alloc, Panic) {
     let h = e4m_ledger_new(); defer e4m_ledger_destroy(h);
     assert(e4m_validate_claim(Claim { group: 17, len: 32768, ..default }) == OK);
     assert(e4m_validate_claim(Claim { first: 32767, len: 2, ..default }) == CORRUPT);
@@ -279,7 +279,7 @@ fn deferred_groups_and_rollback_prefix() can(Alloc, Panic) {
     assert(e4m_replay(h, 11).group == 33 && e4m_replay(h, 11).inode);
 }
 @test
-fn durable_transaction_order_and_abort() can(Alloc, Panic) {
+fn durable_transaction_order_and_abort() can(RawPtr, Alloc, Panic) {
     let h = e4m_ledger_new(); defer e4m_ledger_destroy(h);
     let id = 1u64 << 40;
     assert(e4m_transaction(h, BEGIN, id) == OK && e4m_transaction(h, COMMIT, id) == STATE);
@@ -289,7 +289,7 @@ fn durable_transaction_order_and_abort() can(Alloc, Panic) {
     assert(e4m_transaction(h, ABORT, 0) == OK && e4m_transaction(h, BODY, id + 1) == STATE);
 }
 @test
-fn bounded_complete_leaf_decoder() can(Alloc, Panic) {
+fn bounded_complete_leaf_decoder() can(RawPtr, Alloc, Panic) {
     let h = e4m_ledger_new(); defer e4m_ledger_destroy(h);
     var leaf = [0u8; 4096]; leaf[2] = 16; leaf[17] = 128; leaf[18] = 3; leaf[20] = 7; leaf[25] = 128; leaf[28] = 255; leaf[29] = 255;
     assert(e4m_leaf(h, bytes(leaf), true) == OK);
@@ -316,7 +316,7 @@ fn horizons_eof_and_random_access() can(Panic) {
     assert(e4m_sequential(s, 0, u64.MAX, u64.MAX, 4 * UNIT).window.total == 0);
 }
 @test
-fn markers_survive_reopen_and_throttle_waste() can(Alloc, Panic) {
+fn markers_survive_reopen_and_throttle_waste() can(RawPtr, Alloc, Panic) {
     let h = e4m_history_new(); defer e4m_history_destroy(h);
     let w = Window { start: 0, total: 65536, marker: 4096 };
     for i in 0u32..100u32 { e4m_remember(h, i, w); }
@@ -334,7 +334,7 @@ fn markers_survive_reopen_and_throttle_waste() can(Alloc, Panic) {
     e4m_history(h, CLEAR, 0, 0, 0); assert(e4m_stats(h, 77).issued == 160 && e4m_stats(h, 77).consumed == 30);
 }
 @test
-fn pipelined_sequential_streams() can(Alloc, Panic) {
+fn pipelined_sequential_streams() can(RawPtr, Alloc, Panic) {
     for step in [8192u64, 65536u64, UNIT] {
         let h = e4m_history_new();
         var stream = Stream { ..default }; let size = 128 * UNIT;
@@ -387,7 +387,7 @@ fn owner_turn_and_path_terminal_state() can(Panic) {
     assert(e4m_path_step(RESOLVE, false, false, CORRUPT).stage == TERMINAL);
 }
 @test
-fn advance_order_and_shared_backing() can(Alloc, Panic) {
+fn advance_order_and_shared_backing() can(RawPtr, Alloc, Panic) {
     let h = e4m_mux_new(device(64)); defer e4m_mux_destroy(h);
     let a = e4m_open(h, client(2), false);
     let bg = e4m_ahead(h, a.id, Range { start: 0, len: UNIT });
@@ -409,7 +409,7 @@ fn advance_order_and_shared_backing() can(Alloc, Panic) {
     assert(e4m_next(h, OK).data.ptr as usize == write.data.ptr as usize); end_batch(h);
 }
 @test
-fn device_capabilities_and_poisoning() can(Alloc, Panic) {
+fn device_capabilities_and_poisoning() can(RawPtr, Alloc, Panic) {
     var d = device(0); d.flush = false; d.fua = false; d.read_only = true;
     let h = e4m_mux_new(d); defer e4m_mux_destroy(h);
     let fg = e4m_open(h, client(0), true); assert(fg.depth == 1);

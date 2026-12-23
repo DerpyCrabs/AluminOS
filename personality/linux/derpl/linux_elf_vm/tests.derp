@@ -34,13 +34,13 @@ fn pie() -> [u8; 384] {
     b[288] = 7; b[320] = 4; b[328] = 8; b[336] = 8;
     return b;
 }
-fn parse(s: Slice[u8], full: u64) -> i64 can(Alloc) {
+fn parse(s: Slice[u8], full: u64) -> i64 can(RawPtr, Alloc) {
     var img = image();
     var seg = segment();
     return levm_elf(bytes(s), full, true, inout img, trust(RawPtr) { raw_mut(inout seg) }, 1);
 }
 @test
-fn pie_streaming_and_bias() can(Alloc, Panic) {
+fn pie_streaming_and_bias() can(RawPtr, Alloc, Panic) {
     let b = pie();
     var img = image();
     var seg = segment();
@@ -63,7 +63,7 @@ fn pie_streaming_and_bias() can(Alloc, Panic) {
     assert_eq(parse(b[..], 384), BAD_SEGMENT);
 }
 @test
-fn aarch64_exec_and_dyn() can(Alloc, Panic) {
+fn aarch64_exec_and_dyn() can(RawPtr, Alloc, Panic) {
     var b = pie();
     b[18] = 183;
     var img = image();
@@ -81,7 +81,7 @@ fn aarch64_exec_and_dyn() can(Alloc, Panic) {
     assert_eq(parse(b[..], 4096), BAD_MACHINE);
 }
 @test
-fn malformed_headers() can(Alloc, Panic) {
+fn malformed_headers() can(RawPtr, Alloc, Panic) {
     var b = pie();
     assert_eq(parse(b[..63], 4096), TRUNCATED);
     assert_eq(parse(b[..], 383), TRUNCATED);
@@ -96,7 +96,7 @@ fn malformed_headers() can(Alloc, Panic) {
     assert_eq(parse(b[..], 4096), OVERFLOW);
 }
 @test
-fn bounded_templates_and_interp() can(Alloc, Panic) {
+fn bounded_templates_and_interp() can(RawPtr, Alloc, Panic) {
     var b = pie();
     b[350] = 0; assert_eq(parse(b[..], 4096), BAD_INTERP);
     b[350] = 255; assert_eq(parse(b[..], 4096), BAD_INTERP);
@@ -140,7 +140,7 @@ fn initial_stack() can(Panic) {
     assert_eq(levm_stack(spec, inout out, inout sp), EOVERFLOW);
 }
 @test
-fn root_and_links() can(Alloc, Panic) {
+fn root_and_links() can(RawPtr, Alloc, Panic) {
     var data = [0u8; 80];
     var out = output(data.as_mut_slice());
     let link = LevmLink { path: bytes("/a/b"), target: bytes("../c/d") };

@@ -31,7 +31,7 @@ pub fn wps_reset() can(Alloc, LockLevel <= 1) {
             let table = trust(RawPtr) { move *p };
             root.ids = table.counters();
             root.address = 0;
-            free_typed::[Session](p);
+            trust(RawPtr) { free_typed::[Session](p); }
             (move table).dispose();
         });
 }

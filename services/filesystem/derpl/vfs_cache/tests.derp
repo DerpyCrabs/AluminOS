@@ -22,7 +22,7 @@ fn cache() -> *mut u8 can(Alloc, Panic) {
     assert(c as usize != 0);
     return c;
 }
-fn populate(c: *mut u8) can(Alloc, Panic, LockLevel <= 1) {
+fn populate(c: *mut u8) can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     assert(vc_iput(c, 1, meta(2, 0x41ed), 0, 1, 1));
     assert(vc_iput(c, 1, meta(10, 0x41ed), 0, 1, 1));
     assert(vc_iput(c, 1, meta(30, 0x81a4), 1, 1, 1));
@@ -31,7 +31,7 @@ fn populate(c: *mut u8) can(Alloc, Panic, LockLevel <= 1) {
     assert(vc_dput(c, 1, 10, bytes("x"), Dentry { status: NEGATIVE, ..default }, 1));
 }
 @test
-fn dentry_authority_and_generation() can(Alloc, Panic, LockLevel <= 1) {
+fn dentry_authority_and_generation() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = cache(); defer vc_destroy(c);
     let name = bytes("long-component-over-twenty-three");
     var v = Dentry { status: NEGATIVE, followed: true, uid: 1, gid: 2, ns: 1, ..default };
@@ -50,7 +50,7 @@ fn dentry_authority_and_generation() can(Alloc, Panic, LockLevel <= 1) {
     assert(!vc_dput(c, 1, 2, bytes(".."), v, 2));
 }
 @test
-fn paths_permissions_and_symlinks() can(Alloc, Panic, LockLevel <= 1) {
+fn paths_permissions_and_symlinks() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = cache(); defer vc_destroy(c); populate(c);
     assert(vc_resolve(c, path("/a/f"), false, false).hit.meta.inode == 30);
     assert(vc_resolve(c, path("/a/x"), false, false).status == NEGATIVE);
@@ -71,7 +71,7 @@ fn paths_permissions_and_symlinks() can(Alloc, Panic, LockLevel <= 1) {
     assert(vc_resolve(c, denied, false, false).status == DENIED);
 }
 @test
-fn inode_writeback_and_traversal() can(Alloc, Panic, LockLevel <= 1) {
+fn inode_writeback_and_traversal() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = cache(); defer vc_destroy(c); populate(c);
     assert(vc_update(c, 1, 10, 1, 0, 0));
     assert(vc_update(c, 1, 10, 1, 0, 0));
@@ -88,7 +88,7 @@ fn inode_writeback_and_traversal() can(Alloc, Panic, LockLevel <= 1) {
     assert(vc_count(c, 1) == 2);
 }
 @test
-fn snapshot_lifetime_budget_and_cursor() can(Alloc, Panic, LockLevel <= 1) {
+fn snapshot_lifetime_budget_and_cursor() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = cache();
     let a = Entry { inode: 30, kind: REGULAR, name: bytes("x") };
     let b = Entry { inode: 31, kind: REGULAR, name: bytes("another-long-entry-in-the-listing") };
@@ -112,7 +112,7 @@ fn snapshot_lifetime_budget_and_cursor() can(Alloc, Panic, LockLevel <= 1) {
     vc_snapshot_drop(old);
 }
 @test
-fn rename_remove_and_mkdir() can(Alloc, Panic, LockLevel <= 1) {
+fn rename_remove_and_mkdir() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = cache(); defer vc_destroy(c); populate(c);
     var r = Mutation { op: RENAME, mount: 1, parent: 10, name: bytes("f"), dst_parent: 10, dst_name: bytes("x"), ..default };
     let p = vc_prepare(c, 1, 10, r.name, 10, r.dst_name, true);
@@ -127,7 +127,7 @@ fn rename_remove_and_mkdir() can(Alloc, Panic, LockLevel <= 1) {
     assert(vc_counter(c, NS) == 4);
 }
 @test
-fn cpu_proofs_and_prefix_invalidation() can(Alloc, Panic, LockLevel <= 1) {
+fn cpu_proofs_and_prefix_invalidation() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = vc_new_kernel(0); defer vc_destroy(c); populate(c);
     let q = path("/a/f");
     assert(!vc_resolve(c, q, false, false).proof.valid);
@@ -156,7 +156,7 @@ fn req(parent: Metadata, name: Slice[u8], k: u32) -> Request {
     return Request { mount: 1, parent: parent.inode, meta: parent, name: bytes(name), kind: k, perm: 0x1ff, uid: 10, gid: 15, now: 20, ts: Timestamp { seconds: 9, nanoseconds: 1 }, ..default };
 }
 @test
-fn pending_dac_and_last_close() can(Alloc, Panic, LockLevel <= 1) {
+fn pending_dac_and_last_close() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = cache(); defer vc_destroy(c);
     let root = meta(2, 0x47ff);
     var r = req(root, "name", REGULAR);
@@ -181,7 +181,7 @@ fn pending_dac_and_last_close() can(Alloc, Panic, LockLevel <= 1) {
     assert(vc_pending_change(c, req(meta(3, 0x416d), "b", REGULAR), false).error == ACCESS);
 }
 @test
-fn pending_topology_busy_and_redirects() can(Alloc, Panic, LockLevel <= 1) {
+fn pending_topology_busy_and_redirects() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = cache(); defer vc_destroy(c);
     let r = req(meta(2, 0x41ff), "long-directory-exceeding-inline-size", DIRECTORY);
     let a = vc_pending_change(c, r, false).meta;
@@ -205,7 +205,7 @@ fn pending_topology_busy_and_redirects() can(Alloc, Panic, LockLevel <= 1) {
     assert(vc_counter(c, NODES) == 0);
 }
 @test
-fn kernel_absence_proof_merge_and_commit() can(Alloc, Panic, LockLevel <= 1) {
+fn kernel_absence_proof_merge_and_commit() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = vc_new_kernel(33554432); defer vc_destroy(c);
     let root = meta(2, 0x41ff);
     assert(vc_iput(c, 1, root, 0, 1, 1));
@@ -231,7 +231,7 @@ fn kernel_absence_proof_merge_and_commit() can(Alloc, Panic, LockLevel <= 1) {
     assert(vc_counter(c, TREE) == 2);
 }
 @test
-fn instance_reset_and_mount_isolation() can(Alloc, Panic, LockLevel <= 1) {
+fn instance_reset_and_mount_isolation() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = cache(); let d = cache(); defer vc_destroy(c); defer vc_destroy(d);
     populate(c);
     assert(vc_count(d, 0) == 0);
@@ -244,7 +244,7 @@ fn instance_reset_and_mount_isolation() can(Alloc, Panic, LockLevel <= 1) {
     populate(c);
 }
 @test
-fn sparse_radix_boundaries_and_pruning() can(Alloc, Panic) {
+fn sparse_radix_boundaries_and_pruning() can(RawPtr, Alloc, Panic) {
     let id = vc_xa_new(); defer vc_xa_destroy(id);
     let keys = [0u64, 1u64, 63u64, 64u64, 4095u64, 4096u64, 1u64 << 60, u64.MAX - 1, u64.MAX];
     for i in 0usize..9usize {
@@ -267,7 +267,7 @@ fn sparse_radix_boundaries_and_pruning() can(Alloc, Panic) {
     assert(vc_xa_shape(id).height == 0);
 }
 @test
-fn directory_budget_and_large_edits() can(Alloc, Panic, LockLevel <= 1) {
+fn directory_budget_and_large_edits() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = vc_new(Config { dir_bytes: 192, ..default }); defer vc_destroy(c);
     let s = vc_snapshot_new(null_ptr::[Entry](), 0);
     for i in 1u32..80u32 {
@@ -286,7 +286,7 @@ fn directory_budget_and_large_edits() can(Alloc, Panic, LockLevel <= 1) {
     vc_snapshot_drop(big);
 }
 @test
-fn pressure_capacity_and_order() can(Alloc, Panic, LockLevel <= 1) {
+fn pressure_capacity_and_order() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = cache(); defer vc_destroy(c);
     let root = meta(2, 0x41ff);
     var name = [65u8; 4];
@@ -305,7 +305,7 @@ fn pressure_capacity_and_order() can(Alloc, Panic, LockLevel <= 1) {
     vc_snapshot_drop(s);
 }
 @test
-fn discard_deep_subtree_preserves_siblings() can(Alloc, Panic, LockLevel <= 1) {
+fn discard_deep_subtree_preserves_siblings() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = cache(); defer vc_destroy(c);
     let root = meta(2, 0x41ff);
     let top = vc_pending_change(c, req(root, "top", DIRECTORY), false).meta;
@@ -322,7 +322,7 @@ fn discard_deep_subtree_preserves_siblings() can(Alloc, Panic, LockLevel <= 1) {
     assert(vc_pending_lookup(c, 1, 2, bytes("keep")).inode == sibling.inode);
 }
 @test
-fn lru_overwrite_and_zero_capacity() can(Alloc, Panic, LockLevel <= 1) {
+fn lru_overwrite_and_zero_capacity() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = vc_new(Config { dentries: 2, inodes: 0, ..default }); defer vc_destroy(c);
     assert(!vc_iput(c, 1, meta(2, 0x41ff), 0, 1, 1));
     let name = bytes("key");
@@ -343,7 +343,7 @@ fn lru_overwrite_and_zero_capacity() can(Alloc, Panic, LockLevel <= 1) {
     assert(vc_dget(c, 1, keys[0], name, false, 0, 0, false).inode == 10);
 }
 @test
-fn ranked_radix_and_mutable_visit() can(Alloc, Panic) {
+fn ranked_radix_and_mutable_visit() can(RawPtr, Alloc, Panic) {
     let c = vc_xa_new(); defer vc_xa_destroy(c);
     assert(!vc_xa_put(c, 7, 9).failed);
     assert(!vc_xa_put(c, 0, 9).failed);
@@ -356,7 +356,7 @@ fn ranked_radix_and_mutable_visit() can(Alloc, Panic) {
     assert(vc_xa_get(c, u64.MAX).value == 2);
 }
 @test
-fn stat_sequence_on_stale_directory_and_file() can(Alloc, Panic, LockLevel <= 1) {
+fn stat_sequence_on_stale_directory_and_file() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = vc_new_kernel(0); defer vc_destroy(c); populate(c);
     let dir = 64 + vc_shard(1, 10, empty());
     let file = 64 + vc_shard(1, 30, empty());
@@ -367,7 +367,7 @@ fn stat_sequence_on_stale_directory_and_file() can(Alloc, Panic, LockLevel <= 1)
     assert(!vc_update(c, 1, 30, 1, 0, 0) && vc_seq(c, file) == b + 1);
 }
 @test
-fn redirect_window_and_reuse() can(Alloc, Panic, LockLevel <= 1) {
+fn redirect_window_and_reuse() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = cache(); defer vc_destroy(c);
     let r = req(meta(2, 0x41ff), "f", REGULAR);
     for i in 0u32..4097u32 {
@@ -381,7 +381,7 @@ fn redirect_window_and_reuse() can(Alloc, Panic, LockLevel <= 1) {
     assert(vc_counter(c, NODES) == 0);
 }
 @test
-fn ancestor_resume_and_followed_prefix() can(Alloc, Panic, LockLevel <= 1) {
+fn ancestor_resume_and_followed_prefix() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = vc_new_kernel(0); defer vc_destroy(c); populate(c);
     assert(vc_iput(c, 1, meta(11, 0x41ff), 0, 1, 1));
     assert(vc_dput(c, 1, 10, bytes("b"), positive(11, DIRECTORY), 1));

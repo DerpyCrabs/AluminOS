@@ -12,16 +12,13 @@ pub const STOPPING: u32 = 6;
 pub struct Worker {
     pub id: u64, pub job: Job, pub phase: u32, pub fresh: bool, pub order: u64, pub notify: bool,
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Pool {
     pub workers: Vec[Worker], shutdown: bool, serial: u64, stamp: u64,
 }
 impl Pool {
     pub fn new() -> Pool {
         return Pool { workers: Vec::[Worker].new(), shutdown: false, serial: 0, stamp: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Pool { workers, shutdown: _, serial: _, stamp: _ } = move self;
-        (move workers).dispose();
     }
     pub fn by_id(self, id: u64) -> Option[usize] {
         for i in 0usize..self.workers.len() { if self.workers.as_slice()[i].id == id { return Some(i); } }

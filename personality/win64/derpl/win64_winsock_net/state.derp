@@ -30,11 +30,11 @@ pub struct Meta {
     pub selection: Selection, pub modes: u32 = 0, pub queue: u64 = 0, pub key: u64 = 0
 }
 pub linear struct Socket { pub m: Meta, identity: u64 }
-impl Socket { pub fn dispose(own self) { let Socket { m: _, identity: _ } = move self; } }
+impl Socket { pub fn dispose(own self) { let Socket { .. } = move self; } }
 pub linear struct Event { pub pid: u32, pub id: u64, pub signalled: bool, pub closed: bool, pub refs: usize, pub dirty: bool }
-impl Event { pub fn dispose(own self) { let Event { pid: _, id: _, signalled: _, closed: _, refs: _, dirty: _ } = move self; } }
+impl Event { pub fn dispose(own self) { let Event { .. } = move self; } }
 pub linear struct Chunk { pub id: u64, pub transmit: bool, pub addr: Endpoint, pub data: Vec[u8], pub offset: usize }
-impl Chunk { pub fn dispose(own self) can(Alloc) { let Chunk { id: _, transmit: _, addr: _, data, offset: _ } = move self; (move data).dispose(); } }
+impl Chunk { pub fn dispose(own self) can(Alloc) { let Chunk { data, .. } = move self; (move data).dispose(); } }
 @repr(C)
 pub struct WwsRequest {
     pub pid: u32, pub tid: u32, pub socket: u64, pub over: u64, pub kind: u32,
@@ -55,11 +55,12 @@ pub linear struct Operation {
     pub claimed: bool, pub order: u64
 }
 impl Operation { pub fn dispose(own self) can(Alloc) {
-        let Operation { r: _, result: _, data, dest: _, explicit: _, spans, sent: _, attached: _, generation: _, done: _, skip: _, claimed: _, order: _ } = move self;
+        let Operation { data, spans, .. } = move self;
         (move data).dispose(); (move spans).dispose();
 } }
 pub struct Context { pub pid: u32, pub tid: u32, pub value: u32 }
 pub struct Lease { pub token: u64, pub id: u64, pub kind: u32 = 0, pub deadline: u64 = 0, pub ticket: u64 = 0, pub last: u64 = 0 }
+@derive(std.core.dispose.Dispose)
 pub linear struct World {
     pub sockets: LinearVec[Socket], pub events: LinearVec[Event], pub chunks: LinearVec[Chunk],
     pub ops: LinearVec[Operation], pub native: Vec[Lease], pub contexts: Vec[Context],
@@ -71,11 +72,6 @@ impl World {
         return World { sockets: LinearVec::[Socket].new(), events: LinearVec::[Event].new(), chunks: LinearVec::[Chunk].new(),
             ops: LinearVec::[Operation].new(), native: Vec::[Lease].new(), contexts: Vec::[Context].new(),
             next: 8192, ephemeral: 49152, next_event: 0x4c000002, seq: 0, generation: 0, config: WwsAdapter { ..default }, online: false };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let World { sockets, events, chunks, ops, native, contexts, next: _, ephemeral: _, next_event: _, seq: _, generation: _, config: _, online: _ } = move self;
-        (move sockets).dispose(); (move events).dispose(); (move chunks).dispose();
-        (move ops).dispose(); (move native).dispose(); (move contexts).dispose();
     }
     pub fn index(self, id: u64) -> Option[usize] {
         var lo = 0usize; var hi = self.sockets.len();

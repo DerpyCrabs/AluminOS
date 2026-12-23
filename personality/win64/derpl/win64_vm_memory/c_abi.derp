@@ -9,16 +9,13 @@ import space.{ Space };
 import sections.{ Sections, SectionSpec, window, view_mode };
 import cache.{ Cache, CacheMeta };
 
+@derive(std.core.dispose.Dispose)
 linear struct Memory {
     spaces: LinearVec[Space], sections: Sections, cache: Cache, serial: u64,
 }
 impl Memory {
     fn new() -> Memory {
         return Memory { spaces: LinearVec::[Space].new(), sections: Sections.new(), cache: Cache.new(), serial: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Memory { spaces, sections, cache, serial: _ } = move self;
-        (move spaces).dispose(); (move sections).dispose(); (move cache).dispose();
     }
     fn find(self, epoch: u64) -> Option[usize] {
         for i in 0usize..self.spaces.len() { if self.spaces.at[i].epoch == epoch { return Some(i); } }

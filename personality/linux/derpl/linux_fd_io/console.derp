@@ -2,16 +2,13 @@ import std.alloc.str.{ StrBuf, append_utf8_lossy };
 import std.core.text.{ slice_find_byte };
 import wire.{ ENOMEM, copy };
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Console {
     partial: StrBuf, output: StrBuf, tail: StrBuf, lines: usize, skipped: usize, total: usize,
 }
 impl Console {
     pub fn new() -> Console {
         return Console { partial: StrBuf.new(), output: StrBuf.new(), tail: StrBuf.new(), lines: 0, skipped: 0, total: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Console { partial, output, tail, lines: _, skipped: _, total: _ } = move self;
-        (move partial).dispose(); (move output).dispose(); (move tail).dispose();
     }
     fn emit(inout self, trim: bool) can(Alloc) {
         let n = self.partial.len();

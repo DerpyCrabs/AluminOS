@@ -183,7 +183,7 @@ pub fn release_bar(owner: u32, index: u32, tag: u64) -> bool can(LockLevel <= 2)
                 Borrow.Free => { slot = Borrow.Free; return false; },
                 Borrow.Held(b) => {
                     if b.tag != tag { slot = Borrow.Held(move b); return false; }
-                    let BarLease { tag: _, offset: _, bytes: _, wc: _ } = move b;
+                    let BarLease { .. } = move b;
                     slot = Borrow.Free;
                     return true;
                 },
@@ -367,7 +367,7 @@ pub fn release_msi(io: PciIo, c: PciIrqContext, tag: u64, cancel: bool) -> u32 c
                         let code = status(disable_msi(io, m.layout));
                         if code != 0u32 { h.states[i].failed = true; slot = Route.Single(move m); return code; }
                     }
-                    let MsiLease { tag: _, layout: _, service: _, active: _ } = move m;
+                    let MsiLease { .. } = move m;
                     slot = Route.Free;
                     return 0u32;
                 },

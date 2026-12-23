@@ -23,27 +23,20 @@ fn draw_svg(frame: Frame, bytes: Slice[u8], edge: i32, size: f32) -> Result[bool
 
 // Keep a small, pane-owned set of untinted SVGs. Match the complete source
 // and device size so hover colours, theme changes and scale cannot alias.
+@derive(std.core.dispose.Dispose)
 linear struct Raster {
     source: StrBuf, pixels: StrBuf, width: i32, height: i32,
 }
 impl Raster {
-    pub fn dispose(own self) can(Alloc) {
-        let Raster { source, pixels, width: _, height: _ } = move self;
-        (move source).dispose();
-        (move pixels).dispose();
-    }
     fn paint(self, frame: Frame, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
         return frame.image(ImageView { width: self.width as u32, height: self.height as u32,
                 stride: self.width as usize * 4usize, pixels: self.pixels.as_slice() }, style);
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct SvgCache { entries: LinearVec[Raster], next: usize }
 impl SvgCache {
     pub fn new() -> SvgCache { return SvgCache { entries: LinearVec::[Raster].new(), next: 0usize }; }
-    pub fn dispose(own self) can(Alloc) {
-        let SvgCache { entries, next: _ } = move self;
-        (move entries).dispose();
-    }
     pub fn paint(inout self, frame: Frame, bytes: Slice[u8], w: i32, h: i32, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
         if w <= 0i32 || h <= 0i32 || w > 512i32 || h > 128i32 || bytes.len() > 4096usize {
             ensure(try svg_image(frame, bytes, w, h, style), UiError.Native);
@@ -113,15 +106,9 @@ fn raster_svg(frame: Frame, bytes: Slice[u8], w: i32, h: i32, style: UiStyle, in
 
 // Host-owned Rune frames borrow the image only during this call. Store
 // immutable RGBA rasters on the heap, including the tint in the key.
+@derive(std.core.dispose.Dispose)
 linear struct Icon {
     source: StrBuf, pixels: StrBuf, w: i32, h: i32, inset: f64, ink: Option[u32], shift: Point,
-}
-impl Icon {
-    pub fn dispose(own self) can(Alloc) {
-        let Icon { source, pixels, w: _, h: _, inset: _, ink: _, shift: _ } = move self;
-        (move source).dispose();
-        (move pixels).dispose();
-    }
 }
 linear struct Cache { entries: LinearVec[Icon], next: usize }
 static ICONS: SpinMutex[usize] = SpinMutex::[usize].new(0usize);
@@ -130,7 +117,7 @@ pub fn clear_icons() can(Alloc) {
             if address == 0usize { return; }
             let ptr = trust(RawPtr) { address as *mut Cache };
             let Cache { entries, next: _ } = trust(RawPtr) { move *ptr };
-            free_typed::[Cache](ptr);
+            trust(RawPtr) { free_typed::[Cache](ptr); }
             address = 0usize;
             (move entries).dispose();
         });
@@ -238,15 +225,11 @@ fn cached(inout cache: Cache, bytes: Slice[u8], w: i32, h: i32, inset: f64, ink:
 }
 
 // Each entry owns one source revision and its last device-size raster.
+@derive(std.core.dispose.Dispose)
 pub linear struct TaskIcon {
     application: u32, source: StrBuf, edge: i32, pixels: StrBuf,
 }
 impl TaskIcon {
-    pub fn dispose(own self) can(Alloc) {
-        let TaskIcon { application: _, source, edge: _, pixels } = move self;
-        (move source).dispose();
-        (move pixels).dispose();
-    }
 
     fn paint(inout self, frame: Frame, edge: i32) -> Result[bool, UiError] can(Alloc, Ffi) {
         if self.edge != edge {

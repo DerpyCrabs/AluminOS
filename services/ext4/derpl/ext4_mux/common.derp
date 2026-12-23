@@ -50,6 +50,6 @@ impl Bytes {
         return Bytes { ptr: p as *u8, len: self.len };
     }
     pub fn release(self) can(Alloc) {
-        if self.ptr as usize != 0 { free_typed::[u8](trust(RawPtr) { self.ptr as usize as *mut u8 }); }
+        if self.ptr as usize != 0 { trust(RawPtr) { free_typed::[u8](self.ptr as usize as *mut u8); } }
     }
 }

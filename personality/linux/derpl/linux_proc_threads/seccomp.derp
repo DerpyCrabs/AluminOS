@@ -145,23 +145,15 @@ fn strict_action(arch: u32, nr: u64) -> u32 {
 
 // A nonzero handle is a stable one-based index. Each thread head and each
 // link to an older program holds one reference under the family lock.
+@derive(std.core.dispose.Dispose)
 linear struct Filter {
     refs: usize, prev: usize, depth: usize, code: Vec[Insn],
 }
-impl Filter {
-    pub fn dispose(own self) can(Alloc) {
-        let Filter { refs: _, prev: _, depth: _, code } = move self;
-        (move code).dispose();
-    }
-}
+@derive(std.core.dispose.Dispose)
 pub linear struct Filters { nodes: LinearVec[Filter] }
 impl Filters {
     pub fn new() -> Filters {
         return Filters { nodes: LinearVec::[Filter].new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Filters { nodes } = move self;
-        (move nodes).dispose();
     }
     pub fn retain(inout self, head: usize) {
         if head != 0 { self.nodes.at[head - 1].refs += 1; }

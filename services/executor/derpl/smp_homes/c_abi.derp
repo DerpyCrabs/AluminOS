@@ -52,11 +52,11 @@ linear struct Home {
 impl Home {
     // Required by the generic mutex. Static homes are never moved out.
     pub fn dispose(own self) requires(self.last == 0u64) {
-        let Home { owner, last: _, closing: _, wake: _, serial: _, tasks, floor: _, keys: _, timers } = move self;
+        let Home { owner, tasks, timers, .. } = move self;
         (move tasks).dispose();
         if let Owner.Online(h) = move owner { let HomeLease { generation: _ } = move h; }
         for item in move timers {
-            if let Slot.Owned(t) = move item { let TimerLease { generation: _, ticket: _ } = move t; }
+            if let Slot.Owned(t) = move item { let TimerLease { .. } = move t; }
         }
     }
 }
@@ -217,7 +217,7 @@ fn finish(inout h: Home, id: u64) -> u32 {
             Slot.Free => { slot = Slot.Free; },
             Slot.Owned(t) => {
                 if t.generation == h.last && t.ticket == id {
-                    let TimerLease { generation: _, ticket: _ } = move t;
+                    let TimerLease { .. } = move t;
                     slot = Slot.Free;
                     return OK;
                 }

@@ -228,11 +228,11 @@ pub fn rekey(id: usize, cpu: usize, old: Key, dest: Key, gen: u32) -> bool can(A
     let b = shard(id, max(old.shard(), dest.shard()));
     let first = trust(RawPtr) { (*a).lock.write() };
     defer (move first).unlock();
-    defer publish(a);
+    defer { trust(RawPtr) { publish(a); } }
     if a as usize == b as usize { return migrate(id, cpu, old, dest, gen); }
     let second = trust(RawPtr) { (*b).lock.write() };
     defer (move second).unlock();
-    defer publish(b);
+    defer { trust(RawPtr) { publish(b); } }
     return migrate(id, cpu, old, dest, gen);
 }
 

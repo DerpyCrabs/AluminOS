@@ -116,7 +116,7 @@ fn classifications_and_strings() can(Panic) {
     assert_eq(wcrt_string(17, 4, 0, "abc", "", b.as_mut_slice()).extra, 1u32); assert_eq(b[6], 0u8);
 }
 @test
-fn heap_and_alignment() can(Alloc, Panic) {
+fn heap_and_alignment() can(RawPtr, Alloc, Panic) {
     let nil = null_mut::[u8](); let empty = null_ptr::[u8]();
     let p = wcrt_memory(4, nil, empty, 19, 33); assert(!ptr_is_null(p)); assert_eq((p as usize) % 64, 0usize);
     let _ = wcrt_memory(3, p, empty, 0, 0);

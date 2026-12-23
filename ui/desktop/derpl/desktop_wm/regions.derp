@@ -131,7 +131,7 @@ pub fn visible(d: Desktop, id: u64, proof: bool, inout parts: Vec[Rect]) -> bool
 
 // Lists 0 damage, 1 visible, 2 sampled, 3 measured, 4 active,
 // 5 overlay union, 6 backdrop, 7 transient. A short buffer is untouched.
-pub fn write_rects(s: Slice[Rect], out: *mut Rect, n: usize) -> usize {
+pub fn write_rects(s: Slice[Rect], out: *mut Rect, n: usize) -> usize can(RawPtr) {
     let a = out as usize;
     if n >= s.len() && a != 0 && a % align_of::[Rect]() == 0 && s.len() <= (usize.MAX - a) / size_of::[Rect]() {
         for i in 0usize..s.len() { trust(RawPtr) { *((a + i * size_of::[Rect]()) as *mut Rect) = s[i]; } }
@@ -139,7 +139,7 @@ pub fn write_rects(s: Slice[Rect], out: *mut Rect, n: usize) -> usize {
     return s.len();
 }
 
-pub fn regions(d: Desktop, id: u64, kind: u32, out: *mut Rect, n: usize) -> usize can(Alloc) {
+pub fn regions(d: Desktop, id: u64, kind: u32, out: *mut Rect, n: usize) -> usize can(RawPtr, Alloc) {
     if kind == 0 { return write_rects(d.damage.as_slice(), out, n); }
     if kind == 3 { return write_rects(d.measured.as_slice(), out, n); }
     if kind == 4 { return write_rects(active(d), out, n); }

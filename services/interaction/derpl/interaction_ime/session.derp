@@ -24,17 +24,13 @@ pub const OTHER: u32 = 0x110005u32;
 
 // One dispatch owns zero, one or two ordered edits. Both edits always
 // target the same acquisition, even when focus has since moved.
+@derive(std.core.dispose.Dispose)
 pub linear struct Transaction {
     client: usize, generation: usize, first: u32, second: u32, left: StrBuf, right: StrBuf,
 }
 impl Transaction {
     pub fn new() -> Transaction {
         return Transaction { client: 0, generation: 0, first: 0, second: 0, left: StrBuf.new(), right: StrBuf.new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Transaction { client: _, generation: _, first: _, second: _, left, right } = move self;
-        (move left).dispose();
-        (move right).dispose();
     }
     fn begin(inout self, client: usize, generation: usize) {
         self.client = client;
@@ -98,6 +94,7 @@ fn accent(c: u8, inout out: StrBuf) can(Alloc) {
     }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Session {
     client: usize, generation: usize, active: bool, method: u32,
     acute: bool, spelling: StrBuf, pub clipboard: Clipboard,
@@ -106,11 +103,6 @@ impl Session {
     pub fn new() -> Session {
         return Session { client: 0, generation: 0, active: false, method: 0, acute: false,
             spelling: StrBuf.new(), clipboard: Clipboard.new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Session { client: _, generation: _, active: _, method: _, acute: _, spelling, clipboard } = move self;
-        (move spelling).dispose();
-        (move clipboard).dispose();
     }
     pub fn status(self) -> Reply {
         return result(if self.active { self.generation } else { 0usize }, self.client, self.spelling.len(), self.method);

@@ -12,15 +12,12 @@ import ui.motion.{ Interaction };
 import ui.theme.{ BG };
 import wallpaper.{ Wallpaper, blit };
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Canvas {
     pub bytes: Vec[u8], pub w: u32 = 0, pub h: u32 = 0, pub regions: Vec[EcoRegion], pub hits: Vec[Hit], pub failed: bool = true,
 }
 impl Canvas {
     pub fn new() -> Canvas { return Canvas { bytes: Vec::[u8].new(), regions: Vec::[EcoRegion].new(), hits: Vec::[Hit].new(), ..default }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Canvas { bytes, w: _, h: _, regions, hits, failed: _ } = move self;
-        (move bytes).dispose(); (move regions).dispose(); (move hits).dispose();
-    }
     pub fn start(inout self, w: u32, h: u32, desktop: bool) -> Result[(), UiError] can(Alloc) {
         self.failed = true;
         self.regions.clear();

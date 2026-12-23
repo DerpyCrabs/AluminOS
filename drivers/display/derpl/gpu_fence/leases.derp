@@ -34,7 +34,7 @@ linear struct Registry {
 fn discard(own pin: Pin) {
     match move pin {
         Pin.Empty => {},
-        Pin.Held(p) => { let PinLease { tag: _, flip: _ } = move p; },
+        Pin.Held(p) => { let PinLease { .. } = move p; },
     }
 }
 
@@ -229,7 +229,7 @@ ensures(!result || (match current { Pin.Empty => true, Pin.Held(p) => p.tag != 0
             slot = Pin.Empty;
             discard(move current);
             if p.tag == 0u64 {
-                let PinLease { tag: _, flip: _ } = move p;
+                let PinLease { .. } = move p;
                 current = Pin.Empty;
             } else {
                 current = Pin.Held(move p);

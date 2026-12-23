@@ -36,14 +36,11 @@ fn drop_runs(h: Host, inout runs: Vec[Run], start: usize) {
         if let Some(r) = runs.pop() { let _ = h.done(DROP_FRAMES, r.phys, r.size); }
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Section {
     id: u64, name: Vec[u8], key: u64, file_size: u64, size: u64, maximum: u32, disk: bool, lazy: bool, runs: Vec[Run],
 }
 impl Section {
-    pub fn dispose(own self) can(Alloc) {
-        let Section { id: _, name, key: _, file_size: _, size: _, maximum: _, disk: _, lazy: _, runs } = move self;
-        (move name).dispose(); (move runs).dispose();
-    }
     // A window can intersect several previously materialized ranges.
     fn fill(inout self, h: Host, cache: Cache, start: u64, end: u64) -> bool can(Alloc) {
         let keep = self.runs.len();
@@ -102,14 +99,11 @@ impl Section {
         return 0;
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct View {
     pid: u32, base: u64, offset: u64, len: u64, object: u64, key: u64, file_size: u64, cost: u64, private_runs: Vec[Run],
 }
 impl View {
-    pub fn dispose(own self) can(Alloc) {
-        let View { pid: _, base: _, offset: _, len: _, object: _, key: _, file_size: _, cost: _, private_runs } = move self;
-        (move private_runs).dispose();
-    }
     fn flush(self, h: Host, inout cache: Cache, rel: u64, bytes: u64) -> Reply can(Alloc) {
         if self.key == 0 || rel >= self.len { return ok(1); }
         var n = self.len - rel;
@@ -129,16 +123,13 @@ impl View {
         return pair(1, pressure);
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Sections {
     objects: LinearVec[Section], handles: Vec[Handle], views: LinearVec[View], serial: u64,
 }
 impl Sections {
     pub fn new() -> Sections {
         return Sections { objects: LinearVec::[Section].new(), handles: Vec::[Handle].new(), views: LinearVec::[View].new(), serial: 0x20000000 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Sections { objects, handles, views, serial: _ } = move self;
-        (move objects).dispose(); (move handles).dispose(); (move views).dispose();
     }
     fn lookup(self, pid: u32, id: u64) -> Option[usize] {
         for i in 0usize..self.handles.len() {

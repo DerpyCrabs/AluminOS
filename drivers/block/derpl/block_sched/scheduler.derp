@@ -118,7 +118,7 @@ pub fn open(p: BsPolicy, now: u64) -> u64 can(LockLevel <= 2) {
 }
 
 fn retire(own f: Flight) {
-    let Flight { request, effective: _, submitted: _ } = move f;
+    let Flight { request, .. } = move f;
     let RequestSlot { entry: _ } = move request;
 }
 
@@ -128,7 +128,7 @@ ensures(match slot { Slot.Free => true, _ => false }) {
         Slot.Free => {},
         Slot.Waiting(q) => { let RequestSlot { entry: _ } = move q; },
         Slot.Offering(d) => {
-            let Dispatch { request, ticket: _, effective: _ } = move d;
+            let Dispatch { request, .. } = move d;
             let RequestSlot { entry: _ } = move request;
         },
         Slot.Running(f) => { retire(move f); },
@@ -398,7 +398,7 @@ ensures(result.flight.request.entry.op == FLUSH) {
 // A direct destination is consumed on the first attempt, including Busy.
 fn retry(own d: Dispatch) -> RequestSlot
 ensures(result.entry.op != DIRECT) {
-    let Dispatch { request, effective: _, ticket: _ } = move d;
+    let Dispatch { request, .. } = move d;
     let RequestSlot { entry } = move request;
     var e = entry;
     if e.op == DIRECT { e.op = READ; }

@@ -5,6 +5,7 @@ import heap.{ Heap };
 import abi.{ Host, Reply, MemoryInfo, ok, fail, pair, PAGE, GRAN, HUGE, TOP, COMMIT, RESERVE, PRIVATE, IMAGE, MAPPED, RW, RWX, OOM, INVALID, ADDRESS, BUSY, RESERVE_VA, COPY, UNPINNED, ZERO, up, down, normalize, physical, bucket, fits };
 
 struct Charge { kind: u32, key: u64, size: u64 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Space {
     pub pid: u32, pub epoch: u64, pub used: u64, pub peak: u64, pub limit: u64, pub room: u64, pub direct: u64,
     pub regions: LinearVec[Reservation], pub heap: Heap, pub slabs: Slabs, blocks: Vec[Charge], clock: u64,
@@ -12,10 +13,6 @@ pub linear struct Space {
 impl Space {
     pub fn new(pid: u32, epoch: u64, limit: u64) -> Space {
         return Space { pid: pid, epoch: epoch, used: 0, peak: 0, limit: limit, room: 0, direct: 0, regions: LinearVec::[Reservation].new(), heap: Heap.new(), slabs: Slabs.new(), blocks: Vec::[Charge].new(), clock: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Space { pid: _, epoch: _, used: _, peak: _, limit: _, room: _, direct: _, regions, heap, slabs, blocks, clock: _ } = move self;
-        (move regions).dispose(); (move heap).dispose(); (move slabs).dispose(); (move blocks).dispose();
     }
     pub fn charge(inout self, n: u64) { self.used += n; self.peak = max(self.peak, self.used); }
     pub fn block(inout self, kind: u32, key: u64, n: u64, add: bool) -> Reply can(Alloc) {

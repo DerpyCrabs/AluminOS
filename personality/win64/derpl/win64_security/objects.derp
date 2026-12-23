@@ -37,17 +37,13 @@ pub fn file_key(raw: Slice[u8], cwd: Slice[u8]) -> Result[StrBuf, u32] can(Alloc
     try components(inout out, path);
     return Ok(move out);
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct ObjectSecurity {
     owner: Option[Sid], group: Option[Sid], label: StrBuf, dacl: StrBuf, protected: bool,
 }
 impl ObjectSecurity {
     pub fn new() -> ObjectSecurity {
         return ObjectSecurity { owner: None, group: None, label: StrBuf.new(), dacl: StrBuf.new(), protected: false };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let ObjectSecurity { owner: _, group: _, label, dacl, protected: _ } = move self;
-        (move label).dispose();
-        (move dacl).dispose();
     }
     pub fn update(inout self, ty: u32, fields: u32, owner: Option[Slice[u8]], group: Option[Slice[u8]], label: Option[Slice[u8]], dacl: Option[Slice[u8]]) -> Result[(), u32] can(Alloc) {
         try validate_fields(ty, fields, true);
@@ -100,21 +96,12 @@ impl ObjectSecurity {
 }
 
 // File paths, names, processes, threads, token objects, handles and sync IDs use distinct keys.
+@derive(std.core.dispose.Dispose)
 linear struct Entry { kind: u32, id: u64, name: StrBuf, security: ObjectSecurity }
-impl Entry {
-    pub fn dispose(own self) can(Alloc) {
-        let Entry { kind: _, id: _, name, security } = move self;
-        (move name).dispose();
-        (move security).dispose();
-    }
-}
+@derive(std.core.dispose.Dispose)
 pub linear struct Objects { items: LinearVec[Entry] }
 impl Objects {
     pub fn new() -> Objects { return Objects { items: LinearVec::[Entry].new() }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Objects { items } = move self;
-        (move items).dispose();
-    }
     fn find(self, kind: u32, id: u64, name: Slice[u8]) -> Option[usize] {
         for i in 0usize..self.items.len() {
             if self.items.at[i].kind == kind && self.items.at[i].id == id && slice_eq(self.items.at[i].name.as_slice(), name) { return Some(i); }

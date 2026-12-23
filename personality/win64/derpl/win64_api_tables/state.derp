@@ -22,7 +22,7 @@ pub const DISABLED: u64 = 17;
 
 pub linear struct Ticket { pos: usize, id: u64 }
 impl Ticket {
-    pub fn cancel(own self) { let Ticket { pos: _, id: _ } = move self; }
+    pub fn cancel(own self) { let Ticket { .. } = move self; }
     pub fn publish(own self, arena: MutSlice[u64], tag: u64, key: u64) -> usize {
         let Ticket { pos, id } = move self;
         if pos >= arena.len() || arena.len() - pos < WIDTH || arena[0] != id - 1 || arena[pos] != 0 { return 0; }

@@ -37,7 +37,7 @@ pub fn fits[T](p: usize, n: usize) -> bool {
     let size = size_of::[T]();
     return n == 0 || (p != 0 && p % align_of::[T]() == 0 && n <= (isize.MAX as usize) / size && n <= (usize.MAX - p) / size);
 }
-pub fn ptr(p: usize) -> *mut u8 { return trust(RawPtr) { p as *mut u8 }; }
+pub fn ptr(p: usize) -> *mut u8 can(RawPtr) { return p as *mut u8; }
 pub fn copy(dst: usize, src: usize, n: usize) {
     if n > 0 { trust(RawPtr) { copy_bytes(ptr(dst), ptr(src) as *u8, n); } }
 }
@@ -60,7 +60,7 @@ impl[T] Rows[T] {
         self.cap = cap;
         return true;
     }
-    pub fn release_storage(self) can(Alloc) { free_typed::[T](trust(RawPtr) { self.base as *mut T }); }
+    pub fn release_storage(self) can(Alloc) { trust(RawPtr) { free_typed::[T](self.base as *mut T); } }
     // Capacity is reserved before changing ownership of any row.
     pub fn insert(inout self, i: usize, item: T) {
         trust(RawPtr) {

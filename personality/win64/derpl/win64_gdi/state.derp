@@ -43,19 +43,13 @@ impl Props {
         return 0;
     }
 }
+@derive(std.core.dispose.Dispose)
 linear struct Saved { props: Props, clip: Region }
-impl Saved {
-    pub fn dispose(own self) can(Alloc) { let Saved { props: _, clip } = move self; (move clip).dispose(); }
-}
+@derive(std.core.dispose.Dispose)
 pub linear struct DcEntry {
     id: u64, pub hwnd: u64, pub memory: bool, pub paint: bool, pub props: Props, pub clip: Region, saved: LinearVec[Saved],
 }
 impl DcEntry {
-    pub fn dispose(own self) can(Alloc) {
-        let DcEntry { id: _, hwnd: _, memory: _, paint: _, props: _, clip, saved } = move self;
-        (move clip).dispose();
-        (move saved).dispose();
-    }
     pub fn save(inout self) -> i32 can(Alloc) {
         if self.saved.len() >= (i32.MAX as usize) { return 0; }
         let clip = try self.clip.copy() else |e| return 0;
@@ -94,6 +88,7 @@ impl DcEntry {
         return if reset { bounds.complexity() } else { visible.complexity() };
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct GdiObject {
     id: u64, pub kind: u32, pub style: u32, pub color: u32, pub width: i32, pub hatch: u64, pub face: FontInfo, pub region: Region,
 }
@@ -101,23 +96,17 @@ impl GdiObject {
     pub fn new(kind: u32) -> GdiObject {
         return GdiObject { id: 0, kind: kind, style: 0, color: 0, width: 1, hatch: 0, face: font(-13, "Arial"), region: Region.new() };
     }
-    pub fn dispose(own self) can(Alloc) {
-        let GdiObject { id: _, kind: _, style: _, color: _, width: _, hatch: _, face: _, region } = move self;
-        (move region).dispose();
-    }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct WindowSurface {
     id: u64, pub bitmap: bool, pub surface: Surface, pub generation: u64, pub drawn: bool,
 }
 impl WindowSurface {
-    pub fn dispose(own self) can(Alloc) {
-        let WindowSurface { id: _, bitmap: _, surface, generation: _, drawn: _ } = move self;
-        (move surface).dispose();
-    }
     pub fn touch(inout self) {
         if !self.bitmap { self.generation = self.generation +% 1; self.drawn = true; }
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct GdiState {
     pub dcs: LinearVec[DcEntry], pub objects: LinearVec[GdiObject], pub surfaces: LinearVec[WindowSurface],
     next: [u64; 6], extra: u64,
@@ -126,12 +115,6 @@ impl GdiState {
     pub fn new() -> GdiState {
         return GdiState { dcs: LinearVec::[DcEntry].new(), objects: LinearVec::[GdiObject].new(), surfaces: LinearVec::[WindowSurface].new(),
             next: [0x49100001u64, 0x49200001u64, 0x49300001u64, 0x49400001u64, 0x49500001u64, 0x49600001u64], extra: 0x100000000 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let GdiState { dcs, objects, surfaces, next: _, extra: _ } = move self;
-        (move dcs).dispose();
-        (move objects).dispose();
-        (move surfaces).dispose();
     }
     fn issue(inout self, group: usize) -> u64 {
         let id = self.next[group];

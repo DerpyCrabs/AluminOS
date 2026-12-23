@@ -66,12 +66,12 @@ impl[linear T] LinearChunkedSlab[T] {
             if ptr_is_null(new_dir) {
                 return false;
             }
-            for i in 0usize..self.chunks {
-                trust(RawPtr) {
+            trust(RawPtr) {
+                for i in 0usize..self.chunks {
                     *ptr_add(new_dir, i) = *ptr_add(self.dir, i);
                 }
+                free_typed::[*mut Chunk[T]](self.dir, self.dir_cap);
             }
-            free_typed::[*mut Chunk[T]](self.dir, self.dir_cap);
             self.dir = new_dir;
             self.dir_cap = next_cap;
         }
@@ -208,13 +208,13 @@ impl[linear T] LinearChunkedSlab[T] {
                 }
             }
         }
-        for i in 0usize..self.chunks {
-            trust(RawPtr) {
+        trust(RawPtr) {
+            for i in 0usize..self.chunks {
                 let chunk = *ptr_add(self.dir, i);
                 free_typed::[Chunk[T]](chunk, 1usize);
             }
+            free_typed::[*mut Chunk[T]](self.dir, self.dir_cap);
         }
-        free_typed::[*mut Chunk[T]](self.dir, self.dir_cap);
         self.dir = null_mut::[*mut Chunk[T]]();
         self.dir_cap = 0usize;
         self.chunks = 0usize;
@@ -225,7 +225,7 @@ impl[linear T] LinearChunkedSlab[T] {
     pub fn dispose(own self) can(T.dispose) {
         var slab = move self;
         slab.clear_and_free();
-        let LinearChunkedSlab { dir: _, dir_cap: _, chunks: _, len: _, serial: _, free_head: _ } = move slab;
+        let LinearChunkedSlab { .. } = move slab;
     }
 }
 
@@ -307,12 +307,12 @@ impl[T] ChunkedVec[T] {
             if ptr_is_null(new_dir) {
                 return false;
             }
-            for i in 0usize..self.chunks {
-                trust(RawPtr) {
+            trust(RawPtr) {
+                for i in 0usize..self.chunks {
                     *ptr_add(new_dir, i) = *ptr_add(self.dir, i);
                 }
+                free_typed::[*mut VecChunk[T]](self.dir, self.dir_cap);
             }
-            free_typed::[*mut VecChunk[T]](self.dir, self.dir_cap);
             self.dir = new_dir;
             self.dir_cap = next_cap;
         }
@@ -380,13 +380,13 @@ impl[T] ChunkedVec[T] {
     }
 
     pub fn clear_and_free(inout self) {
-        for i in 0usize..self.chunks {
-            trust(RawPtr) {
+        trust(RawPtr) {
+            for i in 0usize..self.chunks {
                 let chunk = *ptr_add(self.dir, i);
                 free_typed::[VecChunk[T]](chunk, 1usize);
             }
+            free_typed::[*mut VecChunk[T]](self.dir, self.dir_cap);
         }
-        free_typed::[*mut VecChunk[T]](self.dir, self.dir_cap);
         self.dir = null_mut::[*mut VecChunk[T]]();
         self.dir_cap = 0usize;
         self.chunks = 0usize;
@@ -396,6 +396,6 @@ impl[T] ChunkedVec[T] {
     pub fn dispose(own self) {
         var vec = move self;
         vec.clear_and_free();
-        let ChunkedVec { dir: _, dir_cap: _, chunks: _, len: _ } = move vec;
+        let ChunkedVec { .. } = move vec;
     }
 }

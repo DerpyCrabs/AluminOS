@@ -2,15 +2,12 @@ import std.alloc.vec.{ LinearVec, Vec };
 import std.core.text.{ slice_find_byte };
 import buffer.{ Reply, ok, fail, store, length };
 
+@derive(std.core.dispose.Dispose)
 pub linear struct File {
     pub id: u64, pub path: Vec[u8], pub data: Vec[u8], pos: usize,
     writable: bool, pub dirty: bool, eof: bool, unget: Option[u8],
 }
 impl File {
-    pub fn dispose(own self) can(Alloc) {
-        let File { id: _, path, data, pos: _, writable: _, dirty: _, eof: _, unget: _ } = move self;
-        (move path).dispose(); (move data).dispose();
-    }
     fn read(inout self, dst: MutSlice[u8], line: bool) -> usize {
         var i = 0usize;
         if dst.len() != 0 {
@@ -96,12 +93,10 @@ impl File {
         return fail(22);
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Streams { pub files: LinearVec[File], next: u64 }
 impl Streams {
     pub fn new() -> Streams { return Streams { files: LinearVec::[File].new(), next: 512 }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Streams { files, next: _ } = move self; (move files).dispose();
-    }
     pub fn find(self, id: u64) -> Option[usize] {
         var lo = 0usize; var hi = self.files.len();
         while lo < hi {

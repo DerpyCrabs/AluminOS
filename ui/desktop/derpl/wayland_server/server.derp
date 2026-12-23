@@ -3,6 +3,7 @@ import wire.{ Kind, Request };
 import std.alloc.vec.{ LinearVec, Vec };
 import std.core.text.{ slice_eq };
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Server {
     pub id: u64, pub screen: Screen, pub clients: LinearVec[Client], pub owner: u64, pub source: u64, pub generation: u64, pub mime: Vec[u8],
 }
@@ -10,11 +11,6 @@ pub linear struct Server {
 impl Server {
     pub fn new(id: u64, screen: Screen) -> Server {
         return Server { id: id, screen: screen, clients: LinearVec::[Client].new(), owner: 0, source: 0, generation: 1, mime: Vec::[u8].new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Server { id: _, screen: _, clients, owner: _, source: _, generation: _, mime } = move self;
-        (move clients).dispose();
-        (move mime).dispose();
     }
     pub fn find(self, id: u64) -> Option[usize] {
         for i in 0usize..self.clients.len() { if self.clients.at[i].id() == id { return Some(i); } } return None;

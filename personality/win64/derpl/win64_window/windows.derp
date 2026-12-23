@@ -65,14 +65,14 @@ struct Table {
 
 @max_stack(4096)
 fn consume(own w: WindowLease) -> u64 {
-    let WindowLease { hwnd: _, pid: _, tid: _, native } = move w;
+    let WindowLease { native, .. } = move w;
     return native;
 }
 
 @max_stack(4096)
 impl Table {
     pub fn dispose(own self) can(Panic) {
-        let Table { slots, pending, nodes: _, used: _, count: _, last: _, head: _, tail: _, input: _ } = move self;
+        let Table { slots, pending, .. } = move self;
         for s in move slots {
             if let Slot.Live(w) = move s { let _ = consume(move w); }
         }

@@ -137,13 +137,10 @@ impl Region {
     }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct DamageBatch { areas: Vec[Area] }
 impl DamageBatch {
     pub fn new() -> DamageBatch { return DamageBatch { areas: Vec::[Area].new() }; }
-    pub fn dispose(own self) can(Alloc) {
-        let DamageBatch { areas } = move self;
-        (move areas).dispose();
-    }
     pub fn push(inout self, a: Area) -> bool can(Alloc) {
         if !a.empty() { try self.areas.push(a) else |e| return false; }
         return true;

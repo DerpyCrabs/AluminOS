@@ -23,6 +23,7 @@ pub struct CustomFile { pub loader: u64 = 0, pub key: u64 = 0, pub size: u32 = 0
 pub struct Registration { pub factory: u64, pub loader: u64, pub collection: u32 }
 @repr(C)
 pub struct Life { pub status: i32 = 0, pub refs: u32 = 0, pub kind: u32 = 0, pub revision: u64 = 0 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Handle {
     id: u64, pub life: Life, pub text: Text, pub cache: Cache, pub target: Target, pub params: Params, pub features: Vec[Feature], pub file: CustomFile, pub analysis: Analysis,
 }
@@ -30,10 +31,6 @@ impl Handle {
     pub fn new(id: u64, kind: u32) -> Handle {
         return Handle { id: id, life: Life { kind: kind, refs: 1, ..default }, text: Text.new(), cache: Cache.new(), target: Target.new(),
             params: Params { ..default }, features: Vec::[Feature].new(), file: CustomFile { ..default }, analysis: Analysis.new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Handle { id: _, life: _, text, cache, target, params: _, features, file: _, analysis } = move self;
-        (move text).dispose(); (move cache).dispose(); (move target).dispose(); (move features).dispose(); (move analysis).dispose();
     }
     pub fn measure(inout self, fonts: Catalog) -> i32 can(Alloc) {
         if self.life.kind != LAYOUT && self.life.kind != FORMAT { return INVALID; }
@@ -45,16 +42,13 @@ impl Handle {
         return self.life.refs;
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Process {
     pub pid: u32, pub objects: LinearVec[Handle], pub fonts: Catalog, loaders: Vec[Registration], serial: u64,
 }
 impl Process {
     pub fn new(pid: u32) -> Process {
         return Process { pid: pid, objects: LinearVec::[Handle].new(), fonts: Catalog.new(), loaders: Vec::[Registration].new(), serial: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Process { pid: _, objects, fonts, loaders, serial: _ } = move self;
-        (move objects).dispose(); (move fonts).dispose(); (move loaders).dispose();
     }
     pub fn find(self, id: u64, kind: u32) -> Option[usize] {
         for i in 0usize..self.objects.len() {
@@ -110,10 +104,10 @@ impl Process {
         return OK;
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Registry { pub processes: LinearVec[Process] }
 impl Registry {
     pub fn new() -> Registry { return Registry { processes: LinearVec::[Process].new() }; }
-    pub fn dispose(own self) can(Alloc) { let Registry { processes } = move self; (move processes).dispose(); }
     pub fn get(inout self, pid: u32, create: bool) -> Option[usize] can(Alloc) {
         for i in 0usize..self.processes.len() { if self.processes.at[i].pid == pid { return Some(i); } }
         if !create { return None; }

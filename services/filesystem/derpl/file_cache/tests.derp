@@ -15,7 +15,7 @@ fn acquire(ctx: usize, n: usize, align: usize) -> Frame can(Alloc) {
     zero_bytes(p as usize, bytes);
     return Frame { token: p as usize, data: p as usize, bytes: bytes, phys: (align * 4096) as u64 };
 }
-fn release_frame(ctx: usize, f: Frame) can(Alloc) { free_typed::[u8](ptr(f.data)); }
+fn release_frame(ctx: usize, f: Frame) can(Alloc) { trust(RawPtr) { free_typed::[u8](ptr(f.data)); } }
 fn complete(ctx: usize, key: Key, size: Size, generation: u64) can(Alloc) {}
 fn make_cache(ctx: usize) -> *mut u8 can(Alloc, Panic) {
     let c = fc_new(Hooks { ctx: ctx, acquire: acquire, release: release_frame, complete: complete }, 32 * MIB, 0);
@@ -25,10 +25,10 @@ fn make_cache(ctx: usize) -> *mut u8 can(Alloc, Panic) {
 fn key(i: u32) -> Key { return Key { mount: 1, inode: i }; }
 fn ext(i: u32) -> Generation { return Generation { known: true, value: i }; }
 fn view(s: Slice[u8]) -> View { return View { data: trust(RawPtr) { raw_ptr(s[0]) as usize }, len: s.len(), ..default }; }
-fn push(c: *mut u8, k: Key, off: u64, bytes: Slice[u8]) can(Alloc, Panic, LockLevel <= 1) {
+fn push(c: *mut u8, k: Key, off: u64, bytes: Slice[u8]) can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     assert(fc_write(c, 0, k, Write { offset: off, now: 17, ..default }, trust(RawPtr) { raw_ptr(bytes[0]) }, bytes.len()).ok);
 }
-fn check(c: *mut u8, k: Key, offset: u64, expected: Slice[u8]) can(Alloc, Panic, LockLevel <= 1) {
+fn check(c: *mut u8, k: Key, offset: u64, expected: Slice[u8]) can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     var dst = [99u8; 64];
     let r = fc_read(c, 2, k, offset, trust(RawPtr) { raw_mut(inout dst[0]) }, expected.len());
     assert(r.hit && r.bytes == expected.len());
@@ -36,7 +36,7 @@ fn check(c: *mut u8, k: Key, offset: u64, expected: Slice[u8]) can(Alloc, Panic,
     assert(dst[expected.len()] == 99);
 }
 @test
-fn dirty_overlay_retry_and_commit() can(Alloc, Panic, LockLevel <= 1) {
+fn dirty_overlay_retry_and_commit() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(0);
     let k = key(1);
     push(c, k, 0, "abcdefgh");
@@ -60,7 +60,7 @@ fn dirty_overlay_retry_and_commit() can(Alloc, Panic, LockLevel <= 1) {
     assert(fc_destroy(c));
 }
 @test
-fn folio_magazines_and_peers() can(Alloc, Panic) {
+fn folio_magazines_and_peers() can(RawPtr, Alloc, Panic) {
     let c = make_cache(0);
     var items = [0usize; 148];
     for i in 0usize..148usize {
@@ -78,7 +78,7 @@ fn folio_magazines_and_peers() can(Alloc, Panic) {
     assert(fc_destroy(c));
 }
 @test
-fn instances_generation_and_reset() can(Alloc, Panic, LockLevel <= 1) {
+fn instances_generation_and_reset() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(0);
     let other = make_cache(0);
     let k = key(28);
@@ -98,7 +98,7 @@ fn instances_generation_and_reset() can(Alloc, Panic, LockLevel <= 1) {
     assert(fc_destroy(c) && fc_destroy(other));
 }
 @test
-fn read_miss_sparse_and_through() can(Alloc, Panic, LockLevel <= 1) {
+fn read_miss_sparse_and_through() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(0);
     let k = key(4);
     var dst = [99u8; 12];
@@ -117,7 +117,7 @@ fn read_miss_sparse_and_through() can(Alloc, Panic, LockLevel <= 1) {
     assert(fc_destroy(c));
 }
 @test
-fn truncate_failed_pass_and_reuse() can(Alloc, Panic, LockLevel <= 1) {
+fn truncate_failed_pass_and_reuse() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(0);
     let k = key(11);
     push(c, k, 0, "abcdefgh");
@@ -137,13 +137,13 @@ fn truncate_failed_pass_and_reuse() can(Alloc, Panic, LockLevel <= 1) {
     assert(fc_stats(c).dirty == 2 && !fc_step_and_finish_trim(c, k));
     assert(fc_destroy(c));
 }
-fn fc_step_and_finish_trim(c: *mut u8, k: Key) -> bool can(Alloc, Panic, LockLevel <= 1) {
+fn fc_step_and_finish_trim(c: *mut u8, k: Key) -> bool can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let last = fc_step(c, 0, k);
     assert(fc_finish(c, 0, last.token, 0, false).done);
     return last.pre_truncate.known;
 }
 @test
-fn orphan_last_close_and_delayed_unlink() can(Alloc, Panic, LockLevel <= 1) {
+fn orphan_last_close_and_delayed_unlink() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(0);
     let k = key(44);
     assert(fc_open(c, 0, k, ext(12), false).ok && fc_open(c, 0, k, ext(12), false).ok);
@@ -162,7 +162,7 @@ fn orphan_last_close_and_delayed_unlink() can(Alloc, Panic, LockLevel <= 1) {
     assert(fc_destroy(c));
 }
 @test
-fn append_and_overlay_open() can(Alloc, Panic, LockLevel <= 1) {
+fn append_and_overlay_open() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(0);
     let k = key(10);
     let src = ptr(view("xy").data) as *u8;
@@ -185,7 +185,7 @@ fn append_and_overlay_open() can(Alloc, Panic, LockLevel <= 1) {
     assert(fc_destroy(c));
 }
 @test
-fn virtual_migration_and_eligibility() can(Alloc, Panic, LockLevel <= 1) {
+fn virtual_migration_and_eligibility() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(0);
     let v = key(0x80000002);
     let k = key(3);
@@ -206,7 +206,7 @@ fn virtual_migration_and_eligibility() can(Alloc, Panic, LockLevel <= 1) {
     assert(fc_finish(c, 0, plan.token, 0, false).done && fc_destroy(c));
 }
 @test
-fn batch_pin_and_eviction() can(Alloc, Panic, LockLevel <= 1) {
+fn batch_pin_and_eviction() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(0);
     let k = key(19);
     var a = [View { ..default }; 2];
@@ -225,7 +225,7 @@ fn batch_pin_and_eviction() can(Alloc, Panic, LockLevel <= 1) {
     assert(fc_pool_drain(c, false) == 2 && fc_destroy(c));
 }
 @test
-fn second_chance_and_budget() can(Alloc, Panic, LockLevel <= 1) {
+fn second_chance_and_budget() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(0);
     let k = key(7);
     assert(fc_put(c, 0, k, 0, false, 0, view("first")));
@@ -239,7 +239,7 @@ fn second_chance_and_budget() can(Alloc, Panic, LockLevel <= 1) {
     assert(fc_destroy(c));
 }
 @test
-fn classes_reuse_and_validation() can(Alloc, Panic) {
+fn classes_reuse_and_validation() can(RawPtr, Alloc, Panic) {
     let c = make_cache(0);
     assert(fc_class(0) == 4096 && fc_class(4096) == 4096 && fc_class(4097) == FOLIO);
     assert(fc_class(FOLIO) == FOLIO && fc_class(FOLIO + 1) == 0);
@@ -256,7 +256,7 @@ fn classes_reuse_and_validation() can(Alloc, Panic) {
     assert(fc_destroy(c));
 }
 @test
-fn split_budget_and_dma_runs() can(Alloc, Panic, LockLevel <= 1) {
+fn split_budget_and_dma_runs() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(1);
     let k = key(5);
     let v = fc_alloc(c, 2, FOLIO, true);
@@ -278,7 +278,7 @@ fn split_budget_and_dma_runs() can(Alloc, Panic, LockLevel <= 1) {
     assert(fc_destroy(c));
 }
 @test
-fn external_zero_copy_retained_after_discard() can(Alloc, Panic, LockLevel <= 1) {
+fn external_zero_copy_retained_after_discard() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(0);
     let k = key(8);
     let f = acquire(0, 1, 1);
@@ -294,7 +294,7 @@ fn external_zero_copy_retained_after_discard() can(Alloc, Panic, LockLevel <= 1)
     assert(fc_pool_drain(c, false) == 0 && fc_destroy(c));
 }
 @test
-fn pressure_boundaries_and_last_pass_size() can(Alloc, Panic, LockLevel <= 1) {
+fn pressure_boundaries_and_last_pass_size() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(0);
     fc_memory(c, 8 * MIB, 0, 0);
     let k = key(21);
@@ -318,7 +318,7 @@ fn pressure_boundaries_and_last_pass_size() can(Alloc, Panic, LockLevel <= 1) {
     assert(!fc_pressure(c).pending && fc_destroy(c));
 }
 @test
-fn heap_and_physical_limits() can(Alloc, Panic) {
+fn heap_and_physical_limits() can(RawPtr, Alloc, Panic) {
     let c = make_cache(0);
     fc_memory(c, 0, 0, 0);
     let small = fc_policy(c);
@@ -329,7 +329,7 @@ fn heap_and_physical_limits() can(Alloc, Panic) {
     assert(fc_destroy(c));
 }
 @test
-fn mount_batch_and_zero_byte_truncate() can(Alloc, Panic, LockLevel <= 1) {
+fn mount_batch_and_zero_byte_truncate() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(0);
     let k = key(27);
     let other = Key { mount: 2, inode: 27 };
@@ -349,7 +349,7 @@ fn mount_batch_and_zero_byte_truncate() can(Alloc, Panic, LockLevel <= 1) {
     assert(fc_stats(c).dirty == 5 && fc_destroy(c));
 }
 @test
-fn unsigned_offset_and_append_limit() can(Alloc, Panic, LockLevel <= 1) {
+fn unsigned_offset_and_append_limit() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(0);
     let k = key(101);
     let b = view("xy");
@@ -362,7 +362,7 @@ fn unsigned_offset_and_append_limit() can(Alloc, Panic, LockLevel <= 1) {
     assert(fc_destroy(c));
 }
 @test
-fn many_inodes_and_sparse_indexes() can(Alloc, Panic, LockLevel <= 1) {
+fn many_inodes_and_sparse_indexes() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(0);
     for i in 0u32..10000u32 { push(c, key(i), (i as u64) * 65536, "Q"); }
     assert(fc_stats(c).dirty_inodes == 10000);
@@ -373,7 +373,7 @@ fn many_inodes_and_sparse_indexes() can(Alloc, Panic, LockLevel <= 1) {
     assert(fc_stats(c).clean == 4096 && fc_destroy(c));
 }
 @test
-fn clean_watermarks_and_independent_whole_budget() can(Alloc, Panic, LockLevel <= 1) {
+fn clean_watermarks_and_independent_whole_budget() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(0);
     let span = acquire(0, 2048, 1);
     let v = fc_adopt(c, Frame { token: span.token, data: span.data, bytes: span.bytes, ..default }, span.bytes);
@@ -390,7 +390,7 @@ fn clean_watermarks_and_independent_whole_budget() can(Alloc, Panic, LockLevel <
     assert(fc_destroy(c));
 }
 @test
-fn reclaim_skips_locked_shard() can(Alloc, Panic, LockLevel <= 1) {
+fn reclaim_skips_locked_shard() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let c = make_cache(0);
     let k = key(3);
     assert(fc_put(c, 0, k, 0, false, 0, view("held")));
@@ -405,7 +405,7 @@ fn reclaim_skips_locked_shard() can(Alloc, Panic, LockLevel <= 1) {
     assert(fc_destroy(c));
 }
 @test
-fn lease_ownership_is_local_to_instance() can(Alloc, Panic, LockLevel <= 1) {
+fn lease_ownership_is_local_to_instance() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let a = make_cache(0);
     let b = make_cache(0);
     let k = key(3);

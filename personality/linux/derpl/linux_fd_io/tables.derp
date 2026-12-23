@@ -4,22 +4,16 @@ import console.{ Console };
 import wire.{ EAGAIN, EBADF, ENOMEM, EMFILE, EINVAL, EEXIST, EPERM, NONE, NONBLOCK, EOVERFLOW };
 import resources.{ Description, EVENT, MEM, EPOLL, READER, WRITER, PAIR, REGULAR, MAXVAL, DMABUF, SYNC_FILE };
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Client { pub pid: i32, pub stdout: Console, pub stderr: Console }
 impl Client {
     fn new(pid: i32) -> Client { return Client { pid: pid, stdout: Console.new(), stderr: Console.new() }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Client { pid: _, stdout, stderr } = move self;
-        (move stdout).dispose(); (move stderr).dispose();
-    }
 }
 
 pub struct Slot { pub fd: i32, pub file: usize, pub clo: bool }
+@derive(std.core.dispose.Dispose)
 pub linear struct Table { pub clients: LinearVec[Client], pub slots: Vec[Slot], pub limit: i32 }
 impl Table {
-    pub fn dispose(own self) can(Alloc) {
-        let Table { clients, slots, limit: _ } = move self;
-        (move clients).dispose(); (move slots).dispose();
-    }
     pub fn client(self, pid: i32) -> usize {
         for i in 0usize..self.clients.len() { if self.clients.at[i].pid == pid { return i; } }
         return NONE;
@@ -97,6 +91,7 @@ impl Queue {
         return handle;
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct State {
     rights: Vec[Right], buffers: Queue, syncs: Queue,
     pub maps: Vec[Mapping], serial: i64,
@@ -107,10 +102,6 @@ impl State {
     pub fn new() -> State {
         return State { rights: Vec::[Right].new(), buffers: Queue { items: [0u64; BATCH], ..default }, syncs: Queue { items: [0u64; BATCH], ..default },
             maps: Vec::[Mapping].new(), serial: 0, tables: LinearVec::[Table].new(), files: LinearVec::[Description].new(), free: NONE, epoch: 0, pollers: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let State { rights, buffers: _, syncs: _, maps, serial: _, tables, files, free: _, epoch: _, pollers: _ } = move self;
-        (move rights).dispose(); (move maps).dispose(); (move tables).dispose(); (move files).dispose();
     }
     pub fn changed(inout self) { self.epoch = self.epoch +% 1; }
     pub fn table(self, pid: i32) -> usize {

@@ -26,7 +26,7 @@ ensures(result.io.power == 0u64 && result.io.timer == 0u32) {
 }
 
 pub fn close_bus(own b: Bus) {
-    let Bus { serial, io: _, msr: _ } = move b;
+    let Bus { serial, .. } = move b;
     destroy(move serial);
 }
 

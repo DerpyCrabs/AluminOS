@@ -829,8 +829,8 @@ impl[linear T] Surface[T] {
                 started: false, closed: false, pending: false });
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Surface { tree, engine, commands, requests, dispatch: _, size: _, scale: _, caret: _, started: _, closed: _, pending: _ } = move self;
-        let Requests { deadline: _, cursor: _, resize: _, clipboard, copied: _, paste: _, accepts: _, drag, dragging: _ } = move requests;
+        let Surface { tree, engine, commands, requests, .. } = move self;
+        let Requests { clipboard, drag, .. } = move requests;
         (move drag).dispose();
         (move clipboard).dispose();
         (move commands).dispose();

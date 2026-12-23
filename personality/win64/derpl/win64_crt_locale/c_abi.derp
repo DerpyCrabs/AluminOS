@@ -59,7 +59,7 @@ pub fn wcrt_string(op: u32, n: usize, val: u32, a: Slice[u8], b: Slice[u8], dst:
 }
 // 0 malloc, 1 calloc, 2 realloc, 3 free, 4 aligned, 5 copy/move, 6 set, 7 duplicate.
 @export("C")
-pub fn wcrt_memory(op: u32, p: *mut u8, src: *u8, n: usize, arg: usize) -> *mut u8 can(Alloc) {
+pub fn wcrt_memory(op: u32, p: *mut u8, src: *u8, n: usize, arg: usize) -> *mut u8 can(RawPtr, Alloc) {
     return memory(op, p, src, n, arg);
 }
 @export("C")

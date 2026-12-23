@@ -535,7 +535,7 @@ fn maximum_and_integrity_policy() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wsec_access_check(1, imp, bytes(""), bytes(""), 1, mapping).error, 50u32);
 }
 @test
-fn file_paths_and_inherited_defaults() can(Alloc, Panic, LockLevel <= 1) {
+fn file_paths_and_inherited_defaults() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let h = start();
     defer wsec_shutdown();
     let path = try file_key("..\\Cache\\.\\a/file", "C:\\Home\\User") else |e| panic("path");
@@ -568,7 +568,7 @@ fn file_paths_and_inherited_defaults() can(Alloc, Panic, LockLevel <= 1) {
 }
 
 @test
-fn restriction_lists_and_deny_attributes() can(Alloc, Panic, LockLevel <= 1) {
+fn restriction_lists_and_deny_attributes() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let h = start();
     defer wsec_shutdown();
     let imp = value(wsec_duplicate_token(1, h, 0, 0, 2, 2));
@@ -602,7 +602,7 @@ fn restriction_lists_and_deny_attributes() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(word(b[..], 0), 2u32);
 }
 @test
-fn large_lists_and_handle_namespace() can(Alloc, Panic, LockLevel <= 1) {
+fn large_lists_and_handle_namespace() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let h = start();
     defer wsec_shutdown();
     let wd = id("WD");
@@ -684,7 +684,7 @@ fn full_width_hex_rights() can(Alloc, Panic) {
     assert_eq(word(descriptor.as_slice(), 80), u32.MAX);
 }
 @test
-fn trustee_validation_and_discretionary_checks() can(Alloc, Panic, LockLevel <= 1) {
+fn trustee_validation_and_discretionary_checks() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let h = start();
     defer wsec_shutdown();
     let imp = value(wsec_duplicate_token(1, h, 0, 0, 2, 2));

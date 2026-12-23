@@ -120,8 +120,7 @@ fn drop_flight(own f: Flight) {
 
 // Only called at owner teardown after the device has stopped.
 pub fn destroy(own q: Queue) {
-    let Queue { tail: _, retired: _, lost: _, prefix: prefix, pending: pending, previous: _, polls: _, stage: _, irqs: _,
-        slots: slots, head: _, depth: _, stream_stage: _, flush: _, tag: _ } = move q;
+    let Queue { prefix, pending, slots, .. } = move q;
     drop_flight(move prefix);
     drop_flight(move pending);
     for f in move slots { drop_flight(move f); }
@@ -171,12 +170,12 @@ ensures(result == (ns >= LIMIT || polls >= 10000000u32)) {
     return expired;
 }
 
-fn issue(inout q: Queue, io: RcsIo, kind: u32, batch: u64, previous: u32, next: Record, inout r: RcsResult) -> Result[SubmissionTicket, u32]
+fn issue(inout lost: bool, io: RcsIo, kind: u32, batch: u64, previous: u32, next: Record, inout r: RcsResult) -> Result[SubmissionTicket, u32]
 requires(kind >= 1u32 && kind <= 6u32)
 ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
     let reservation = try reserve(previous, kind, batch, next.status, next.seq);
     let packet = consume(move reservation);
-    q.lost = true;
+    lost = true;
     let publish = io.publish;
     let fault = publish(io.ctx, packet);
     if fault != 0u32 { r.fault = fault; return Err(IO); }
@@ -186,6 +185,16 @@ ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
     done.scheduled = scheduled;
     if kind != PREFIX { done.start = now(io); }
     return Ok(SubmissionTicket { record: done });
+}
+
+fn enqueue(inout slot: Flight, inout lost: bool, io: RcsIo, c: RcsCmd, previous: u32, next: Record, inout r: RcsResult) -> Result[u64, u32]
+requires(c.op >= 1u32 && c.op <= 6u32 && c.op != FLUSH)
+ensures(match result { Ok(_) => true, Err(e) => e != 0u32, }) {
+    if let Flight.Issued(_) = slot { return Err(PENDING); }
+    let ticket = try issue(inout lost, io, c.op, c.batch, previous, next, inout r);
+    let start = ticket.record.start;
+    install(inout slot, move ticket);
+    return Ok(start);
 }
 
 fn submit(inout q: Queue, io: RcsIo, c: RcsCmd, inout r: RcsResult) -> Result[(), u32]
@@ -218,21 +227,19 @@ ensures(match result { Ok(_) => !q.lost, Err(e) => e != 0u32, }) {
     }
     if c.op != SEAL && seq <= prior.seq { return Err(SEQUENCE); }
     let next = Record { seq: seq, status: c.status, baseline: prior.baseline, ..default };
-    let ticket = try issue(inout q, io, c.op, c.batch, prior.tail, next, inout r);
     if c.op == STREAM {
         let i = (q.head +% q.depth) & 15usize;
-        install(inout q.slots[i], move ticket);
+        let _ = try enqueue(inout q.slots[i], inout q.lost, io, c, prior.tail, next, inout r);
         q.depth = q.depth +% 1usize;
         q.flush = true;
     } else if c.op == PREFIX {
-        install(inout q.prefix, move ticket);
+        let _ = try enqueue(inout q.prefix, inout q.lost, io, c, prior.tail, next, inout r);
     } else {
-        q.previous = ticket.record.start;
+        q.previous = try enqueue(inout q.pending, inout q.lost, io, c, prior.tail, next, inout r);
         q.stage = 0u32;
         q.polls = 0u32;
         q.irqs = 0u64;
         clear(inout q.prefix);
-        install(inout q.pending, move ticket);
     }
     q.lost = false;
     return Ok(());
@@ -408,7 +415,7 @@ ensures(match result { Ok(_) => !q.flush, Err(e) => e != 0u32, }) {
     if q.lost { return Err(LOST); }
     let previous = q.tail;
     let next = Record { seq: next_tag(q.tag), status: c.status, ..default };
-    let ticket = try issue(inout q, io, FLUSH, 0, previous, next, inout r);
+    let ticket = try issue(inout q.lost, io, FLUSH, 0, previous, next, inout r);
     let outcome = wait_flush(io, ticket.record, c.offset, q.retired, inout r);
     let SubmissionTicket { record: done } = move ticket;
     try outcome;

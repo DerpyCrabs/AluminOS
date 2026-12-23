@@ -53,7 +53,7 @@ pub fn whttp_reset() can(Alloc, LockLevel <= 1) {
             let p = trust(RawPtr) { address as *mut HandleTable };
             let table = trust(RawPtr) { move *p };
             address = 0;
-            free_typed::[HandleTable](p);
+            trust(RawPtr) { free_typed::[HandleTable](p); }
             (move table).dispose();
         });
 }

@@ -51,7 +51,7 @@ impl State {
         return ok(1);
     }
     fn dispose(own self) can(Alloc) {
-        let State { processes, files, dirs, pipes, mail, seq: _, cookie: _ } = move self;
+        let State { processes, files, dirs, pipes, mail, .. } = move self;
         (move mail).dispose();
         (move pipes).dispose();
         (move dirs).dispose();
@@ -74,7 +74,7 @@ pub fn wfs_reset() can(Alloc, LockLevel <= 1) {
             let p = trust(RawPtr) { address as *mut State };
             let state = trust(RawPtr) { move *p };
             address = 0;
-            free_typed::[State](p);
+            trust(RawPtr) { free_typed::[State](p); }
             (move state).dispose();
         });
 }

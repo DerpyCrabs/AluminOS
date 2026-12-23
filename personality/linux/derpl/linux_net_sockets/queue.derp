@@ -10,6 +10,7 @@ pub fn result(n: i64) -> Received { return Received { result: n, ..default }; }
 
 // Reserve return space before taking any reference. Consumption, truncation,
 // and closing the last endpoint must succeed under allocation pressure.
+@derive(std.core.dispose.Dispose)
 pub linear struct Ledger { pending: usize, released: Vec[u64] }
 impl Ledger {
     pub fn new() -> Ledger { return Ledger { pending: 0, released: Vec::[u64].new() }; }
@@ -19,12 +20,9 @@ impl Ledger {
         for i in 0usize..n { dst[i] = self.released.pop() ?? 0; }
         return n;
     }
-    pub fn dispose(own self) can(Alloc) {
-        let Ledger { pending: _, released } = move self;
-        (move released).dispose();
-    }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Rights { files: Vec[u64] }
 impl Rights {
     fn settle(inout self, inout book: Ledger, delivered: usize) can(Alloc) {
@@ -32,21 +30,12 @@ impl Rights {
         for i in delivered..self.files.len() { let _ = book.released.push(self.files.at[i]); }
         self.files.clear();
     }
-    pub fn dispose(own self) can(Alloc) {
-        let Rights { files } = move self;
-        (move files).dispose();
-    }
 }
+@derive(std.core.dispose.Dispose)
 linear struct Message {
     data: Vec[u8], start: usize, source: Address, rights: Rights,
 }
-impl Message {
-    pub fn dispose(own self) can(Alloc) {
-        let Message { data, start: _, source: _, rights } = move self;
-        (move data).dispose();
-        (move rights).dispose();
-    }
-}
+@derive(std.core.dispose.Dispose)
 pub linear struct Queue { items: LinearVec[Message], pub size: usize }
 impl Queue {
     pub fn new() -> Queue { return Queue { items: LinearVec::[Message].new(), size: 0 }; }
@@ -59,10 +48,6 @@ impl Queue {
         for i in 0usize..self.items.len() { self.items.at[i].rights.settle(inout book, 0); }
         self.items.clear();
         self.size = 0;
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Queue { items, size: _ } = move self;
-        (move items).dispose();
     }
     pub fn push(inout self, data: Slice[u8], source: Address, ids: Slice[u64], packet: bool, inout book: Ledger) -> i64 can(Alloc) {
         if !packet && data.len() == 0 { return if ids.len() == 0 { 0i64 } else { INVALID }; }

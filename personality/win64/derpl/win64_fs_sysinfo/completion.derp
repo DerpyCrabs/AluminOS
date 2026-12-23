@@ -16,13 +16,10 @@ pub fn io_status(write: bool, requested: u32, bytes: u32, error: u32, out: WfsOu
     return r;
 }
 struct Completion { pid: u32, tid: u32, routine: u64, over: u64, bytes: u64, error: u32 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Mail { pending: Vec[Completion] }
 impl Mail {
     pub fn new() -> Mail { return Mail { pending: Vec::[Completion].new() }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Mail { pending } = move self;
-        (move pending).dispose();
-    }
     pub fn queue(inout self, pid: u32, tid: u32, routine: u64, over: u64, bytes: u64, error: u32) -> WfsResult can(Alloc) {
         if routine == 0 { return ok(0); }
         if tid == 0 || over == 0 { return fail(87); }

@@ -16,7 +16,7 @@ impl Owner {
             seat: Seat.new(), editors: LinearVec::[Editor].new() };
     }
     pub fn dispose(own self) can(Alloc) {
-        let Owner { id: _, system, edits, notices, seat: _, editors } = move self;
+        let Owner { system, edits, notices, editors, .. } = move self;
         (move editors).dispose();
         (move system).dispose();
         (move edits).dispose();
@@ -84,7 +84,7 @@ pub fn ime_reset() can(Alloc, LockLevel <= 1) {
             let ptr = trust(RawPtr) { address as *mut Pool };
             let pool = trust(RawPtr) { move *ptr };
             address = 0;
-            free_typed::[Pool](ptr);
+            trust(RawPtr) { free_typed::[Pool](ptr); }
             (move pool).dispose();
         });
 }

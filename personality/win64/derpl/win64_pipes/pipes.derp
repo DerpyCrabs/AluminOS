@@ -119,17 +119,17 @@ struct Registry {
 @max_stack(4096)
 fn abandon(own slot: IoSlot) {
     if let IoSlot.Live(p) = move slot {
-        let PendingPipeIo { request: _, ticket: _, index: _, server: _, modes: _, sent: _, result: _, claimed: _ } = move p;
+        let PendingPipeIo { .. } = move p;
     }
 }
 
 @max_stack(4096)
 impl Registry {
     pub fn dispose(own self) {
-        let Registry { handles, instances: _, queue, serial: _, sequence: _, published: _, cursor: _ } = move self;
+        let Registry { handles, queue, .. } = move self;
         for slot in move queue {
             if let IoSlot.Live(p) = move slot {
-                let PendingPipeIo { request: _, ticket: _, index: _, server: _, modes: _, sent: _, result: _, claimed: _ } = move p;
+                let PendingPipeIo { .. } = move p;
             }
         }
         for item in move handles {
@@ -232,7 +232,7 @@ pub fn create(c: Create, inout out: u64) -> u32 can(LockLevel <= 1) {
 
 @max_stack(4096)
 fn finish(own token: PendingPipeIo, bytes: u32, error: u32, immediate: bool) -> IoSlot {
-    let PendingPipeIo { request, ticket, index, server, modes, sent, result: _, claimed: _ } = move token;
+    let PendingPipeIo { request, ticket, index, server, modes, sent, .. } = move token;
     let event = if immediate && error != 0u32 { 0u64 } else { request.event & ~1u64 };
     let result = Completion { ticket: ticket, bytes: bytes, error: error, event: event,
         post_port: post(request.event, immediate, error, modes) };

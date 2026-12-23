@@ -21,7 +21,7 @@ fn algorithm(name: Slice[u8]) -> u32 {
 }
 pub linear struct Entry[T] { id: u64, value: T }
 impl[T] Entry[T] {
-    pub fn dispose(own self) { let Entry { id: _, value: _ } = move self; }
+    pub fn dispose(own self) { let Entry { .. } = move self; }
 }
 linear struct Handles[T] {
     base: u64, next: u64, entries: LinearVec[Entry[T]],
@@ -29,7 +29,7 @@ linear struct Handles[T] {
 impl[T] Handles[T] {
     fn new(base: u64) -> Handles[T] { return Handles::[T] { base: base, next: 0, entries: LinearVec::[Entry[T]].new() }; }
     fn dispose(own self) can(Alloc) {
-        let Handles { base: _, next: _, entries } = move self;
+        let Handles { entries, .. } = move self;
         (move entries).dispose();
     }
     fn lower(self, id: u64) -> usize {
@@ -77,6 +77,7 @@ impl[T] Handles[T] {
 }
 struct Provider { alg: u32, mode: u32, keyed: bool }
 struct Watch { store: u64, event: u64 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Session {
     providers: Handles[Provider], hashes: Handles[Mac], keys: Handles[Secret],
     contexts: Handles[u32], legacy: Handles[Mac], watches: Vec[Watch],
@@ -103,11 +104,6 @@ impl Session {
             keys: Handles::[Secret].new(0x45800000), contexts: Handles::[u32].new(0x46000000),
             legacy: Handles::[Mac].new(0x47000000), watches: Vec::[Watch].new(),
         };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Session { providers, hashes, keys, contexts, legacy, watches } = move self;
-        (move providers).dispose(); (move hashes).dispose(); (move keys).dispose();
-        (move contexts).dispose(); (move legacy).dispose(); (move watches).dispose();
     }
     pub fn open(inout self, name: Slice[u8], flags: u32) -> WcryResult can(Alloc) {
         let alg = algorithm(name);

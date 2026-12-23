@@ -47,12 +47,12 @@ static USER_OBJECTS: StaticIrqLinearOrderedMutex[Table, 1] = StaticIrqLinearOrde
 
 @max_stack(4096)
 fn drop_object(own o: ObjectLease) {
-    let ObjectLease { id: _, pid: _, parent_station: _, name_hash: _, desktop: _, refcount: _ } = move o;
+    let ObjectLease { .. } = move o;
 }
 
 @max_stack(4096)
 fn drop_handle(own h: HandleLease) {
-    let HandleLease { handle: _, pid: _, object_id: _, granted: _ } = move h;
+    let HandleLease { .. } = move h;
 }
 
 @max_stack(4096)
@@ -522,7 +522,8 @@ ensures(result.error == ERR_OK || result.retired_count == 0u32) {
         }
     }
     var current = obj_id;
-    for _step in 0usize..4usize {
+    for _step in 0usize..4usize
+    invariant(res.error == ERR_OK && res.retired_count <= 4u32) {
         if current == 0u64 { break; }
         if has_handle_for_object(t, current) || has_child_desktop(t, current) {
             break;

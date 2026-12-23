@@ -25,19 +25,11 @@ pub struct WnsResult {
     pub handle: u64 = 0,
     pub count: usize = 0,
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Session { pub id: u64, archive: Archive }
-impl Session {
-    pub fn dispose(own self) can(Alloc) {
-        let Session { id: _, archive } = move self;
-        (move archive).dispose();
-    }
-}
+@derive(std.core.dispose.Dispose)
 linear struct Pool { serial: u64, sessions: LinearVec[Session] }
 impl Pool {
-    pub fn dispose(own self) can(Alloc) {
-        let Pool { serial: _, sessions } = move self;
-        (move sessions).dispose();
-    }
     fn find(self, id: u64) -> Option[usize] {
         for i in 0usize..self.sessions.len() {
             if self.sessions.at[i].id == id { return Some(i); }

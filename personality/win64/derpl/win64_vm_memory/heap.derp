@@ -38,13 +38,10 @@ pub fn placement(low: u64, high: u64, owners: Slice[u64], teb: u64, cls: u32) ->
     }
     return fail(OOM);
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Heap { chunks: Vec[Chunk], blocks: Vec[Block] }
 impl Heap {
     pub fn new() -> Heap { return Heap { chunks: Vec::[Chunk].new(), blocks: Vec::[Block].new() }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Heap { chunks, blocks } = move self;
-        (move chunks).dispose(); (move blocks).dispose();
-    }
     pub fn slab(inout self, h: Host, n: u64, cpu: u32, heap: bool) -> u64 can(Alloc) {
         let step = bucket(n);
         if step > 524288 || n == 0 { return 0; }

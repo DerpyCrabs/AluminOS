@@ -30,6 +30,7 @@ pub fn capacity(n: u32, runtime: bool) -> usize {
     return min(n as usize, 16777216);
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Stream {
     cap: usize, head: usize, bytes: Vec[u8], frames: Vec[usize],
 }
@@ -38,12 +39,6 @@ impl Stream {
 
     pub fn new(cap: usize) -> Stream {
         return Stream { cap: cap, head: 0, bytes: Vec::[u8].new(), frames: Vec::[usize].new() };
-    }
-
-    pub fn dispose(own self) can(Alloc) {
-        let Stream { cap: _, head: _, bytes, frames } = move self;
-        (move bytes).dispose();
-        (move frames).dispose();
     }
 
     pub fn clear(inout self) {
@@ -106,21 +101,13 @@ impl Stream {
     }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Pipe {
     pub id: u64, pub server: u32, pub client: u32, pub state: u32, pub generation: u64,
     pub limit: u32, pub framed: bool, pub direction: u32, pub name: Vec[u8], pub incoming: Stream, pub outgoing: Stream,
 }
 
 impl Pipe {
-
-    pub fn dispose(own self) can(Alloc) {
-        let Pipe {
-            id: _, server: _, client: _, state: _, generation: _, limit: _, framed: _, direction: _, name, incoming, outgoing
-        } = move self;
-        (move name).dispose();
-        (move incoming).dispose();
-        (move outgoing).dispose();
-    }
 
     pub fn valid(self, a: Alias) -> bool { return a.side == 0 || a.generation == self.generation; }
 

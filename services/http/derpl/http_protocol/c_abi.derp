@@ -64,7 +64,7 @@ impl Owners {
             managers: Store::[Manager].new(), workers: Store::[Supervisor].new(), engines: Store::[Engine].new() };
     }
     fn dispose(own self) can(Alloc) {
-        let Owners { next: _, key: _, lease: _, streams, sockets, managers, workers, engines } = move self;
+        let Owners { streams, sockets, managers, workers, engines, .. } = move self;
         (move streams).dispose();
         (move sockets).dispose();
         (move managers).dispose();
@@ -93,7 +93,7 @@ pub fn http_reset() can(Alloc, LockLevel <= 1) {
             let p = trust(RawPtr) { address as *mut Owners };
             let owners = trust(RawPtr) { move *p };
             address = 0;
-            free_typed::[Owners](p);
+            trust(RawPtr) { free_typed::[Owners](p); }
             (move owners).dispose();
         });
 }

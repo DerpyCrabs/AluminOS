@@ -18,14 +18,14 @@ pub fn create(h: Hooks) -> usize can(Alloc) {
     let p = alloc_typed::[Pool](1);
     if p as usize == 0 { return 0; }
     let slots = alloc_typed::[Stack](MEGA + 1);
-    if slots as usize == 0 { free_typed::[Pool](p); return 0; }
+    if slots as usize == 0 { trust(RawPtr) { free_typed::[Pool](p); } return 0; }
     trust(RawPtr) {
         for i in 0usize..(MEGA + 1) { *ptr_add(slots, i) = Stack { head: SpinMutex::[usize].new(0) }; }
         * p = Pool { slots: slots, hooks: h, stats: [AtomicU64.new(0); 10], pins: AtomicU64.new(0) };
     }
     return p as usize;
 }
-pub fn pool(id: usize) -> *mut Pool { return trust(RawPtr) { id as *mut Pool }; }
+pub fn pool(id: usize) -> *mut Pool can(RawPtr) { return id as *mut Pool; }
 fn buf(b: usize) -> *mut Buffer { return trust(RawPtr) { b as *mut Buffer }; }
 fn stack(id: usize, i: usize) -> *Stack { return trust(RawPtr) { ptr_add((*pool(id)).slots, i) as *Stack }; }
 pub fn belongs(id: usize, b: usize) -> bool { return b != 0 && trust(RawPtr) { (*buf(b)).home == id }; }
@@ -71,8 +71,8 @@ fn drop_block(id: usize, b: usize) can(Alloc) {
         let h = trust(RawPtr) { (*pool(id)).hooks }; let give_back = h.release;
         give_back(h.ctx, f);
         if !external(b) && f.bytes != MIB { add(id, if f.bytes == PAGE { 8usize } else { 9usize }, 1); }
-    } else { free_typed::[u8](ptr(f.data)); }
-    free_typed::[Buffer](buf(b));
+    } else { trust(RawPtr) { free_typed::[u8](ptr(f.data)); } }
+    trust(RawPtr) { free_typed::[Buffer](buf(b)); }
 }
 fn fresh(id: usize, size: usize) -> usize can(Alloc) {
     let h = trust(RawPtr) { (*pool(id)).hooks }; let give_back = h.release;
@@ -91,7 +91,7 @@ pub fn heap(id: usize, size: usize) -> usize can(Alloc) {
     let p = alloc_typed::[Buffer](1);
     if p as usize == 0 { return 0; }
     let raw = alloc_typed::[u8](max(size, 1usize));
-    if raw as usize == 0 { free_typed::[Buffer](p); return 0; }
+    if raw as usize == 0 { trust(RawPtr) { free_typed::[Buffer](p); } return 0; }
     trust(RawPtr) { *p = Buffer { home: id, refs: AtomicU64.new(1), frame: Frame { data: raw as usize, bytes: size, ..default }, pages: false, ..default }; }
     return p as usize;
 }
@@ -201,8 +201,8 @@ pub fn reset(id: usize) can(Alloc) {
 }
 pub fn destroy(id: usize) can(Alloc) {
     reset(id);
-    free_typed::[Stack](trust(RawPtr) { (*pool(id)).slots });
-    free_typed::[Pool](pool(id));
+    trust(RawPtr) { free_typed::[Stack]((*pool(id)).slots); }
+    trust(RawPtr) { free_typed::[Pool](pool(id)); }
 }
 
 // An immutable external backing has a host-owned lifetime token. It is

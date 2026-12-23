@@ -94,6 +94,7 @@ pub struct Layout {
 pub fn empty_layout() -> Layout { return Layout { area: Rect { ..default }, ..default }; }
 struct Long { index: i32, value: u64 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Window {
     pub children_dirty: bool,
     pub control: Control,
@@ -107,15 +108,6 @@ pub linear struct Window {
 }
 
 impl Window {
-    pub fn dispose(own self) can(Alloc) {
-        let Window { children_dirty: _, control, info: _, name, title, paint, props, longs, retiring: _ } = move self;
-        (move control).dispose();
-        (move name).dispose();
-        (move title).dispose();
-        (move paint).dispose();
-        (move props).dispose();
-        (move longs).dispose();
-    }
 
     pub fn class_long(inout self, index: i32, write: bool, value: u64) -> u64 can(Alloc) {
         for i in 0usize..self.longs.len() {
@@ -135,6 +127,7 @@ impl Window {
 @repr(C)
 pub struct Release { pub hwnd: u64 = 0, pub native: u64 = 0 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Windows {
     pub items: LinearVec[Window],
     pub classes: LinearVec[Class],
@@ -156,14 +149,6 @@ impl Windows {
             next_hwnd: 0x10000,
             released: Vec::[Release].new()
         };
-    }
-
-    pub fn dispose(own self) can(Alloc) {
-        let Windows { items, classes, z, input: _, next_atom: _, next_hwnd: _, released } = move self;
-        (move items).dispose();
-        (move classes).dispose();
-        (move z).dispose();
-        (move released).dispose();
     }
 
     pub fn class_index(self, pid: u32, atom: u16, name: Slice[u8]) -> Option[usize] {

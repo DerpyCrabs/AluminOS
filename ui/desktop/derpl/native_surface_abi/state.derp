@@ -124,6 +124,7 @@ pub fn blank() -> NsaWindow {
     return NsaWindow { bounds: b, windowed: b, request: b, ..default };
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct NativeWindow {
     identity: u64,
     pub w: NsaWindow,
@@ -135,11 +136,6 @@ pub linear struct NativeWindow {
 impl NativeWindow {
     pub fn new(w: NsaWindow) -> NativeWindow {
         return NativeWindow { identity: w.id, w: w, title: Vec::[u8].new(), icon: Vec::[u8].new(), last_paint: NsaRect { ..default } };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let NativeWindow { identity: _, w: _, title, icon, last_paint: _ } = move self;
-        (move title).dispose();
-        (move icon).dispose();
     }
 }
 
@@ -236,6 +232,7 @@ pub struct Applet {
     pub kind: u32,
     pub view: u64,
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Layer {
     pub view: u64,
     pub window: u64,
@@ -243,13 +240,8 @@ pub linear struct Layer {
     pub epoch: u64,
     pub regions: Vec[NsaHit],
 }
-impl Layer {
-    pub fn dispose(own self) can(Alloc) {
-        let Layer { view: _, window: _, revision: _, epoch: _, regions } = move self;
-        (move regions).dispose();
-    }
-}
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Edit {
     pub id: u64,
     pub token: u64,
@@ -258,13 +250,9 @@ pub linear struct Edit {
 }
 impl Edit {
     pub fn apply(own self, inout window: NativeWindow) can(Alloc) {
-        let Edit { id: _, token: _, icon, data } = move self;
+        let Edit { icon, data, .. } = move self;
         if icon { (move replace(inout window.icon, move data)).dispose(); }
         else { (move replace(inout window.title, move data)).dispose(); }
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Edit { id: _, token: _, icon: _, data } = move self;
-        (move data).dispose();
     }
 }
 
@@ -424,9 +412,8 @@ impl State {
     }
     pub fn dispose(own self) can(Alloc) {
         let State {
-            last: _, runtime: _, shell: _, tickets, provider, rates, screens, windows,
-            refs, chains, slots, frames, commands, layers, closes, anchors, applets,
-            edits, events, held, observed: _, idle: _
+            tickets, provider, rates, screens, windows, refs, chains, slots, frames, commands, layers, closes,
+            anchors, applets, edits, events, held, ..
         } = move self;
         if let Provider.Installed(p) = move provider {
             let ProviderSession { key: _ } = move p;

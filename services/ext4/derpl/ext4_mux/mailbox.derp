@@ -57,9 +57,9 @@ pub fn e4m_mail_new() -> *mut u8 can(Alloc, LockLevel <= 1) {
     let g = alloc_typed::[Gate](1);
     if g as usize == 0 { return null_mut::[u8](); }
     let p = alloc_typed::[Mailbox](1);
-    if p as usize == 0 { free_typed::[Gate](g); return null_mut::[u8](); }
+    if p as usize == 0 { trust(RawPtr) { free_typed::[Gate](g); } return null_mut::[u8](); }
     let slots = alloc_typed::[Slot](MAX_REQUESTS);
-    if slots as usize == 0 { free_typed::[Mailbox](p); free_typed::[Gate](g); return null_mut::[u8](); }
+    if slots as usize == 0 { trust(RawPtr) { free_typed::[Mailbox](p); free_typed::[Gate](g); } return null_mut::[u8](); }
     trust(RawPtr) {
         for i in 0usize..MAX_REQUESTS { *ptr_add(slots, i) = Slot { msg: blank(), ..default }; }
         * p = Mailbox { identity: identity as u64, slots: slots, ..default };
@@ -69,7 +69,7 @@ pub fn e4m_mail_new() -> *mut u8 can(Alloc, LockLevel <= 1) {
 }
 // Exclusive shutdown refuses to discard a request or published reply.
 @export("C")
-pub fn e4m_mail_destroy(h: *mut u8) -> bool can(Alloc) {
+pub fn e4m_mail_destroy(h: *mut u8) -> bool can(RawPtr, Alloc) {
     if h as usize == 0 { return false; }
     trust(RawPtr) {
         let g = h as *mut Gate;
@@ -79,7 +79,7 @@ pub fn e4m_mail_destroy(h: *mut u8) -> bool can(Alloc) {
     return true;
 }
 @export("C")
-pub fn e4m_mail_state(h: *mut u8, charge: usize) -> MailState can(LockLevel <= 1) {
+pub fn e4m_mail_state(h: *mut u8, charge: usize) -> MailState can(RawPtr, LockLevel <= 1) {
     if h as usize == 0 { return MailState { ..default }; }
     return trust(RawPtr) { (*(h as *mut Gate)).lock.with::[MailState](|inout addr| {
                 trust(RawPtr) {
@@ -165,7 +165,7 @@ fn transfer(p: *mut Mailbox, op: u32, msg: Message, charge: usize) -> Transfer {
 // Payload and metadata are opaque caller-owned keys. Pass Request.charge()
 // on submit. Publish and fail return the key to wake after leaving the gate.
 @export("C")
-pub fn e4m_mail(h: *mut u8, op: u32, msg: Message, charge: usize) -> Transfer can(LockLevel <= 1) {
+pub fn e4m_mail(h: *mut u8, op: u32, msg: Message, charge: usize) -> Transfer can(RawPtr, LockLevel <= 1) {
     if h as usize == 0 { return reject(STATE, msg); }
     return trust(RawPtr) { (*(h as *mut Gate)).lock.with::[Transfer](|inout addr| {
                 return transfer(trust(RawPtr) { addr as *mut Mailbox }, op, msg, charge);
@@ -192,7 +192,7 @@ pub struct WorkerState {
     pub quiescent: bool = false, pub progress: u32 = 0
 }
 @export("C")
-pub fn e4m_worker_state(h: *mut u8, failed: bool, outstanding: usize, background: bool, progress: u32) -> WorkerState {
+pub fn e4m_worker_state(h: *mut u8, failed: bool, outstanding: usize, background: bool, progress: u32) -> WorkerState can(RawPtr) {
     var s = WorkerState { progress: progress, ..default };
     if h as usize == 0 { return s; }
     trust(RawPtr) {
@@ -210,7 +210,7 @@ pub fn e4m_worker_state(h: *mut u8, failed: bool, outstanding: usize, background
     return s;
 }
 @export("C")
-pub fn e4m_worker_destroy(h: *mut u8) -> bool can(Alloc) {
+pub fn e4m_worker_destroy(h: *mut u8) -> bool can(RawPtr, Alloc) {
     if h as usize == 0 { return false; }
     let s = e4m_worker_state(h, false, 0, false, READY);
     if s.count != 0 || s.internal { return false; }
@@ -229,7 +229,7 @@ pub const TAKE_INTERNAL: u32 = 5;
 // Check capacity before submitting to the owner. ACCEPT binds an owner ID
 // or queues an immediate admission error. Drain POLL before owner polling.
 @export("C")
-pub fn e4m_worker(h: *mut u8, op: u32, id: Key, msg: Message) -> Transfer {
+pub fn e4m_worker(h: *mut u8, op: u32, id: Key, msg: Message) -> Transfer can(RawPtr) {
     if h as usize == 0 { return reject(STATE, msg); }
     trust(RawPtr) {
         let p = h as *mut Work;

@@ -52,15 +52,7 @@ static MM_TIMERS: StaticIrqLinearOrderedMutex[MmTable, 1] = StaticIrqLinearOrder
 
 @max_stack(4096)
 fn drop_mm_timer(own t: MmTimerLease) {
-    let MmTimerLease {
-        id: _,
-        period_ns: _,
-        next_due_ns: _,
-        resolution_ms: _,
-        cb: _,
-        user: _,
-        flags: _,
-    } = move t;
+    let MmTimerLease { .. } = move t;
 }
 
 @max_stack(4096)

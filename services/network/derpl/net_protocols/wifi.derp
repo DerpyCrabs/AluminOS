@@ -80,7 +80,7 @@ ensures(result < 16usize && result == ((id & 15u64) as usize)) {
 }
 
 fn retire(own p: Pending) {
-    let Pending { key, nonce: _, replay: _, id: _ } = move p;
+    let Pending { key, .. } = move p;
     let Pairwise { bytes: _ } = move key;
 }
 
@@ -195,7 +195,7 @@ fn commit(inout slot: Slot, id: u64, replay: u64) -> bool {
         Slot.Empty | Slot.Cleared(_) => { slot = Slot.Empty; return false; },
         Slot.Live(p) => {
             if !fresh(id, p.id, replay, p.replay) { slot = Slot.Live(move p); return false; }
-            let Pending { key, nonce, replay: _, id: _ } = move p;
+            let Pending { key, nonce, .. } = move p;
             slot = Slot.Live(Pending { key: move key, nonce: nonce, replay: replay, id: id });
             return true;
         },

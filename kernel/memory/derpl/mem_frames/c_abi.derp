@@ -62,7 +62,7 @@ impl Ledger {
     // mutex never transfers ownership of its payload to callers; omit @max_stack
     // here because older clang versions spill by-value `own self` in dead dispose().
     pub fn dispose(own self) requires(self.cpus == 0u64 && self.serial == 0u64) {
-        let Ledger { cpus: _, epoch: _, serial: _, physical: _, blocks: _, grants: _, pins: _, reserved: _, records: _, slots } = move self;
+        let Ledger { slots, .. } = move self;
         for slot in move slots {
             match move slot {
                 Slot.Empty => {},

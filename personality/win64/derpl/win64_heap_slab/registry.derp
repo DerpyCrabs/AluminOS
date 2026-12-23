@@ -21,15 +21,15 @@ impl Registry {
     // This permanent IRQ mutex never transfers ownership. Process teardown
     // consumes individual leases in place, without moving the backing arrays.
     pub fn dispose(own self) can(Panic) {
-        let Registry { epoch: _, serial: _, directory, used: _, occupied: _, pages } = move self;
+        let Registry { directory, pages, .. } = move self;
         for slot in move pages {
             if let Slot.Head(h) = move slot {
-                let SubpageLease { id: _, cls: _ } = move h;
+                let SubpageLease { .. } = move h;
             }
         }
         for bucket in move directory {
             if let Bucket.Active(c) = move bucket {
-                let ChunkLease { base: _, id: _, bank: _ } = move c;
+                let ChunkLease { .. } = move c;
             }
         }
     }
@@ -195,7 +195,7 @@ fn drop_page(inout slot: Slot, page: usize, force: bool) -> bool can(LockLevel <
         Slot.Empty => { slot = Slot.Empty; return false; },
         Slot.Head(h) => {
             if !clear(page, force) { slot = Slot.Head(move h); return false; }
-            let SubpageLease { id: _, cls: _ } = move h;
+            let SubpageLease { .. } = move h;
             slot = Slot.Empty;
             return true;
         },
@@ -242,7 +242,7 @@ requires(i < BUCKETS) {
     let b = inout t.directory[i];
     match move b {
         Bucket.Active(c) => {
-            let ChunkLease { base: _, id: _, bank: _ } = move c;
+            let ChunkLease { .. } = move c;
             b = Bucket.Deleted;
             t.used[bank] = false;
             return true;

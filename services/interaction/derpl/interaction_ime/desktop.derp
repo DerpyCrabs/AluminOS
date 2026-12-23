@@ -3,26 +3,17 @@ import std.alloc.vec.{ LinearVec, Vec };
 import std.core.text.{ is_valid_utf8, slice_eq };
 import common.{ Reply, result, ok, fail, send, next, increment, INVALID, UNSET, CAPACITY };
 
+@derive(std.core.dispose.Dispose)
 linear struct Item { id: usize, text: StrBuf }
-impl Item {
-    pub fn dispose(own self) can(Alloc) {
-        let Item { id: _, text } = move self;
-        (move text).dispose();
-    }
-}
 
 const HISTORY_BYTES: usize = 67108864usize;
+@derive(std.core.dispose.Dispose)
 pub linear struct Clipboard {
     generation: usize, present: bool, text: StrBuf, history: LinearVec[Item],
 }
 impl Clipboard {
     pub fn new() -> Clipboard {
         return Clipboard { generation: 0, present: false, text: StrBuf.new(), history: LinearVec::[Item].new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Clipboard { generation: _, present: _, text, history } = move self;
-        (move text).dispose();
-        (move history).dispose();
     }
     pub fn paste(self) -> Option[Slice[u8]] {
         if self.present { return Some(self.text.as_slice()); }
@@ -117,16 +108,13 @@ impl Clipboard {
 }
 
 struct Notice { id: usize, network: u32 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Notices {
     history: Vec[Notice], revision: usize, quiet: bool, network: u32, toast: usize, until: usize,
 }
 impl Notices {
     pub fn new() -> Notices {
         return Notices { history: Vec::[Notice].new(), revision: 0, quiet: false, network: 0, toast: 0, until: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Notices { history, revision: _, quiet: _, network: _, toast: _, until: _ } = move self;
-        (move history).dispose();
     }
     // Snapshot, observe offline/online, toggle quiet, clear, dismiss, entry.
     pub fn access(inout self, op: u32, arg: usize) -> Reply can(Alloc) {

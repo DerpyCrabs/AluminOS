@@ -105,6 +105,7 @@ pub struct Input {
 }
 pub struct Tab { pub item: EcoWindowInfo, pub left: i32, pub right: i32, pub button: Target, pub close: Target }
 pub struct Rail { pub scroll: i32 = 0, pub limit: i32 = 0, pub owner: u64 = 0, pub active: u64 = 0 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Model {
     pub status: EcoStatus, pub details: Details, pub input: Input, pub query: StrBuf,
     pub windows: Vec[EcoWindowInfo], pub wifi: Vec[Entry], pub clips: Vec[Entry], pub out: EcoOutputInfo,
@@ -120,11 +121,6 @@ impl Model {
             windows: Vec::[EcoWindowInfo].new(), wifi: Vec::[Entry].new(), clips: Vec::[Entry].new(), out: EcoOutputInfo { ..default },
             bindings: Vec::[Binding].new(), interaction: Interaction.new(), symbols: SvgCache.new(), icons: LinearVec::[TaskIcon].new(),
             tabs: Vec::[Tab].new(), rail: Rail { ..default }, ..default };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Model { status: _, details: _, input: _, query, windows, wifi, clips, out: _, view: _, owner: _, width: _, height: _, scale: _, bindings, interaction: _, hot: _, symbols, icons, tabs, rail: _, task_scroll: _, task_width: _, tasks: _, scroll: _, content: _ } = move self;
-        (move query).dispose(); (move windows).dispose(); (move wifi).dispose(); (move clips).dispose();
-        (move bindings).dispose(); (move symbols).dispose(); (move icons).dispose(); (move tabs).dispose();
     }
     pub fn register(inout self, b: Binding) -> Result[Target, UiError] can(Alloc) {
         try self.bindings.push(b) else |e| return Err(UiError.Native);

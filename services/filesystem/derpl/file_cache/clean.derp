@@ -11,7 +11,7 @@ pub fn locate(rows: Rows[Clean], index: u64) -> usize {
     }
     return lo;
 }
-pub fn lookup(e: *mut Inode, index: u64, whole: bool) -> *mut Clean {
+pub fn lookup(e: *mut Inode, index: u64, whole: bool) -> *mut Clean can(RawPtr) {
     trust(RawPtr) {
         if whole {
             if (*e).whole.b == 0 { return null_mut::[Clean](); }
@@ -23,7 +23,7 @@ pub fn lookup(e: *mut Inode, index: u64, whole: bool) -> *mut Clean {
         return rows.at(i);
     }
 }
-pub fn invalidate(p: usize, cpu: usize, e: *mut Inode, start: u64, end: u64, tail: bool) can(Alloc) {
+pub fn invalidate(p: usize, cpu: usize, e: *mut Inode, start: u64, end: u64, tail: bool) can(RawPtr, Alloc) {
     trust(RawPtr) {
         if (*e).whole.b != 0 {
             (*e).clean_bytes -= (*e).whole.len;
@@ -43,7 +43,7 @@ pub fn invalidate(p: usize, cpu: usize, e: *mut Inode, start: u64, end: u64, tai
     }
 }
 // Success transfers exactly one reference, including equal-sized updates.
-pub fn install(p: usize, cpu: usize, e: *mut Inode, own item: Clean, whole: bool) -> bool can(Alloc) {
+pub fn install(p: usize, cpu: usize, e: *mut Inode, own item: Clean, whole: bool) -> bool can(RawPtr, Alloc) {
     trust(RawPtr) {
         let len = item.len; var old_b = 0usize; var old_len = 0usize;
         if whole { old_b = (*e).whole.b; old_len = (*e).whole.len; (*e).whole = move item; }
@@ -105,7 +105,7 @@ pub fn evict(id: usize, cpu: usize, whole: bool, pressure: bool, target: usize) 
         let s = shard(id, add(id, cursor, 1));
         let g = if pressure { match trust(RawPtr) { (*s).lock.try_write() } { Some(v) => move v, None => continue } } else { trust(RawPtr) { (*s).lock.write() } };
         let bytes = victim(bank(id), cpu, s, whole);
-        publish(s);
+        trust(RawPtr) { publish(s); }
         (move g).unlock();
         if bytes != 0 {
             misses = 0;
@@ -159,7 +159,7 @@ pub fn unpin(p: usize, cpu: usize, b: usize) can(Alloc) {
     let owned = FolioPin { block: b };
     (move owned).consume(p, cpu);
 }
-pub fn borrow(id: usize, cpu: usize, key: Key, index: u64, whole: bool, out: *mut View, n: usize) -> usize can(Alloc, LockLevel <= 1) {
+pub fn borrow(id: usize, cpu: usize, key: Key, index: u64, whole: bool, out: *mut View, n: usize) -> usize can(RawPtr, Alloc, LockLevel <= 1) {
     if id == 0 || n == 0 || (whole && n != 1) || !fits::[View](out as usize, n) { return 0; }
     let count = access::[usize](id, key, false, |s, k| {
             trust(RawPtr) {
@@ -183,7 +183,7 @@ pub fn borrow(id: usize, cpu: usize, key: Key, index: u64, whole: bool, out: *mu
 struct Fill { n: usize = 0, grew: bool = false }
 // Single heap inputs are copied. A batch transfers pins only after the
 // generation check. Empty slots are skipped and consumed slots are cleared.
-pub fn fill(id: usize, cpu: usize, key: Key, index: u64, gen: u64, whole: bool, views: *mut View, n: usize, batch: bool) -> usize can(Alloc, LockLevel <= 1) {
+pub fn fill(id: usize, cpu: usize, key: Key, index: u64, gen: u64, whole: bool, views: *mut View, n: usize, batch: bool) -> usize can(RawPtr, Alloc, LockLevel <= 1) {
     if id == 0 || !fits::[View](views as usize, n) || (!batch && n != 1) || (whole && n != 1) { return 0; }
     let cap = if whole { 8 * MIB } else { FOLIO };
     if !batch {

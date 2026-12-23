@@ -109,7 +109,7 @@ pub fn strings(code: u32, n: usize, val: u32, a: Slice[u8], b: Slice[u8], dst: M
 }
 // Pointer arguments must belong to the calling process and be pinned for the call.
 // The allocation provider accepts free for both ordinary and aligned storage.
-pub fn memory(op: u32, p: *mut u8, src: *u8, n: usize, arg: usize) -> *mut u8 can(Alloc) {
+pub fn memory(op: u32, p: *mut u8, src: *u8, n: usize, arg: usize) -> *mut u8 can(RawPtr, Alloc) {
     let nil = null_mut::[u8]();
     if op == 0 { return alloc_bytes(max(1usize, n)); }
     if op == 1 {

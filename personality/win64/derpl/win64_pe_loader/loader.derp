@@ -37,6 +37,7 @@ pub struct WpeModule {
     pub timestamp: usize
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Module {
     pub meta: WpeModule,
     pub name: Vec[u8],
@@ -57,16 +58,6 @@ impl Module {
         };
         let m = WpeModule { pid: pid, base: 0, end: 0, entry: 0, teb: 0, refs: 1, state: LOADING, attached: false, main: false, dll: false, pinned: false, pdata: 0, pdata_size: 0, slot: usize.MAX, raw: 0, fill: 0, callbacks: 0, preferred: 0, timestamp: 0 };
         return Ok(Module { meta: m, name: move name, path: Vec::[u8].new(), strings: Vec::[u8].new(), syms: Vec::[Symbol].new(), template: Vec::[u8].new(), calls: Vec::[u8].new(), scope: 0 });
-    }
-
-    pub fn dispose(own self) can(Alloc) {
-        let Module { meta: _, name, path, strings, syms, template, calls, scope: _ } = move self;
-        (move name).dispose();
-        (move path).dispose();
-        (move strings).dispose();
-        (move syms).dispose();
-        (move template).dispose();
-        (move calls).dispose();
     }
 
     fn remember(inout self, pe: Pe, b: Slice[u8], dir: Directory) -> Result[(), u32] can(Alloc) {
@@ -129,6 +120,7 @@ impl Module {
     }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Binding { pid: u64, dll: Vec[u8], name: Vec[u8], num: usize, value: u64 }
 
 impl Binding {
@@ -141,15 +133,11 @@ impl Binding {
         return None;
     }
 
-    pub fn dispose(own self) can(Alloc) {
-        let Binding { pid: _, dll, name, num: _, value: _ } = move self;
-        (move dll).dispose();
-        (move name).dispose();
-    }
 }
 
 pub struct Gate { pub base: u64, pub target: u64, pub index: usize }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Loader {
     pub id: u64,
     pub modules: LinearVec[Module],
@@ -176,14 +164,6 @@ fn same_name(n: Slice[u8], s: Slice[u8], ext: bool) -> bool {
 impl Loader {
     pub fn new(id: u64) -> Loader {
         return Loader { id: id, modules: LinearVec::[Module].new(), dirs: LinearVec::[Folder].new(), gates: Vec::[Gate].new(), bindings: LinearVec::[Binding].new(), cookie: 256 };
-    }
-
-    pub fn dispose(own self) can(Alloc) {
-        let Loader { id: _, modules, dirs, gates, bindings, cookie: _ } = move self;
-        (move modules).dispose();
-        (move dirs).dispose();
-        (move gates).dispose();
-        (move bindings).dispose();
     }
 
     pub fn retire(inout self, pid: u64) can(Alloc) {

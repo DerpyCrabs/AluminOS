@@ -33,14 +33,14 @@ fn install(next: usize) can(Alloc, Ffi, Block) {
     if old != 0 {
         let ptr = trust(RawPtr) { old as *mut Shell };
         let prev = trust(RawPtr) { move *ptr };
-        free_typed::[Shell](ptr);
+        trust(RawPtr) { free_typed::[Shell](ptr); }
         (move prev).dispose();
     }
 }
 impl Shell {
 
     fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Shell { m, pane, wallpaper, width: _, height: _, pending, outputs, syncing: _, panel, decor, popup } = move self;
+        let Shell { m, pane, wallpaper, pending, outputs, panel, decor, popup, .. } = move self;
         (move pane).dispose();
         (move m).dispose();
         (move wallpaper).dispose();
@@ -59,7 +59,7 @@ impl Shell {
 @extern("C") fn FT_Done_Face(face: *mut u8) -> i32;
 @extern("C") fn FT_Done_FreeType(lib: *mut u8) -> i32;
 @export("C")
-pub fn eco_shell_set_font(slot: u32, font_ptr: *u8, font_len: usize) -> bool can(Ffi) {
+pub fn eco_shell_set_font(slot: u32, font_ptr: *u8, font_len: usize) -> bool can(RawPtr, Ffi) {
     if slot >= 16 || ptr_is_null(font_ptr) || font_len == 0 || font_len > i64.MAX as usize { return false; }
     var lib = null_mut::[u8]();
     if trust(RawPtr) { FT_Init_FreeType(raw_mut(inout lib)) } != 0 { return false; }
@@ -70,7 +70,7 @@ pub fn eco_shell_set_font(slot: u32, font_ptr: *u8, font_len: usize) -> bool can
     return rune_register_font(slot, font_ptr, font_len);
 }
 @export("C")
-pub fn eco_shell_init(font_ptr: *u8, font_len: usize) -> bool can(Alloc, Ffi, Block) {
+pub fn eco_shell_init(font_ptr: *u8, font_len: usize) -> bool can(RawPtr, Alloc, Ffi, Block) {
     if !eco_shell_set_font(0, font_ptr, font_len) { return false; }
     let pane = match Surface::[Model].new(Size { width: 1.0, height: 1.0 }, 1.0, dispatch) { Ok(v) => move v, Err(_) => return false };
     let next = Shell { m: Model.new(), pane: move pane, wallpaper: Wallpaper.new(), width: 0, height: 0,
@@ -90,7 +90,7 @@ pub fn eco_shell_shutdown() can(Alloc, Ffi, Block) {
 }
 // A null pointer with zero length clears the application's icon.
 @export("C")
-pub fn eco_shell_set_app_icon(app_id: u32, ptr: *u8, len: usize) -> bool can(Alloc) {
+pub fn eco_shell_set_app_icon(app_id: u32, ptr: *u8, len: usize) -> bool can(RawPtr, Alloc) {
     if ptr_is_null(ptr) != (len == 0) || len > 1048576 { return false; }
     return with_shell::[bool](|inout s| {
             if len == 0 { return set_app_icon(inout s.m.icons, app_id, ""); }
@@ -99,7 +99,7 @@ pub fn eco_shell_set_app_icon(app_id: u32, ptr: *u8, len: usize) -> bool can(All
         }) ?? false;
 }
 @export("C")
-pub fn eco_shell_set_wallpaper(ptr: *u8, len: usize) -> bool can(Alloc, Ffi) {
+pub fn eco_shell_set_wallpaper(ptr: *u8, len: usize) -> bool can(RawPtr, Alloc, Ffi) {
     if ptr_is_null(ptr) || len == 0 { return false; }
     return with_shell::[bool](|inout s| {
             let bytes = trust(RawPtr) { slice_from_raw(ptr, len) };
@@ -205,13 +205,13 @@ pub fn eco_shell_end_windows() -> bool can(Alloc) {
         }) ?? false;
 }
 @export("C")
-pub fn eco_shell_set_wifi_entry(index: u32, generation: u64, ptr: *u8, len: usize) -> bool can(Alloc) {
+pub fn eco_shell_set_wifi_entry(index: u32, generation: u64, ptr: *u8, len: usize) -> bool can(RawPtr, Alloc) {
     return with_shell::[bool](|inout s| {
             return entry(inout s.m.wifi, index, generation, ptr, len);
         }) ?? false;
 }
 @export("C")
-pub fn eco_shell_set_clipboard_entry(index: u32, id: u64, ptr: *u8, len: usize) -> bool can(Alloc) {
+pub fn eco_shell_set_clipboard_entry(index: u32, id: u64, ptr: *u8, len: usize) -> bool can(RawPtr, Alloc) {
     return with_shell::[bool](|inout s| {
             return entry(inout s.m.clips, index, id, ptr, len);
         }) ?? false;

@@ -7,6 +7,7 @@ import workers.{ Pool, RESERVED, REGISTERED, READY, RUNNING, STOPPING };
 import futex.{ cancel, enqueue, finish, valid_word };
 import errno.{ EPERM, EACCES, ESRCH, ENOMEM, EINVAL, EAGAIN, EINTR, ECHILD, EFAULT, ENOSYS };
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Process {
     pid: i32, parent: i32, launch: i32, live: usize, code: i32, exiting: bool, zombie: bool,
     serial_child: i32, borrower: i32, exec_tid: i32, image: u64, cpus: u64, calls: u64, seq: u64,
@@ -20,11 +21,6 @@ impl Process {
             pgid: pid, sid: pid, did_exec: false, dumpable: 1,
             calls: 0, seq: 0, umask: 18, actions: Vec::[Action].new() };
     }
-    pub fn dispose(own self) can(Alloc) {
-        let Process { pid: _, parent: _, launch: _, live: _, code: _, exiting: _, zombie: _, serial_child: _,
-            borrower: _, exec_tid: _, image: _, cpus: _, calls: _, seq: _, pgid: _, sid: _, did_exec: _, dumpable: _, umask: _, actions } = move self;
-        (move actions).dispose();
-    }
     fn running(self) -> bool { return self.live > 0 && !self.exiting && !self.zombie; }
     fn snapshot(self, out: MutSlice[u64]) -> i64 {
         if out.len() < 12 { return EFAULT; }
@@ -36,6 +32,7 @@ impl Process {
     }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Family {
     groups: LinearVec[Process], saved: LinearVec[Snapshot], pub slots: LinearVec[ThreadSlot], pub pool: Pool,
     filters: Filters, next: i32, serial: u64,
@@ -44,10 +41,6 @@ impl Family {
     pub fn new() -> Family {
         return Family { groups: LinearVec::[Process].new(), saved: LinearVec::[Snapshot].new(), slots: LinearVec::[ThreadSlot].new(),
             pool: Pool.new(), filters: Filters.new(), next: 0, serial: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Family { groups, saved, slots, pool, filters, next: _, serial: _ } = move self;
-        (move groups).dispose(); (move saved).dispose(); (move slots).dispose(); (move pool).dispose(); (move filters).dispose();
     }
     fn process(self, pid: i32) -> Option[usize] {
         for i in 0usize..self.groups.len() { if self.groups.at[i].pid == pid { return Some(i); } }

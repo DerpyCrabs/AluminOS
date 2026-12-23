@@ -93,7 +93,7 @@ impl CompactName {
         if self.len > INLINE { return Bytes { ptr: self.heap as *u8, len: self.len }; }
         return Bytes { ptr: trust(RawPtr) { raw_ptr(self.short[0]) }, len: self.len };
     }
-    pub fn release(self) can(Alloc) { if self.len > INLINE { free_typed::[u8](self.heap); } }
+    pub fn release(self) can(Alloc) { if self.len > INLINE { trust(RawPtr) { free_typed::[u8](self.heap); } } }
 }
 
 @repr(C)

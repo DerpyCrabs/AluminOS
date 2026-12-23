@@ -35,13 +35,13 @@ struct Table {
 
 @max_stack(4096)
 fn consume(own key: KeyHandleLease) -> usize {
-    let KeyHandleLease { pid: _, hkey: _, node, access: _, watch_gen: _ } = move key;
+    let KeyHandleLease { node, .. } = move key;
     return node;
 }
 
 impl Table {
     pub fn dispose(own self) can(Panic) {
-        let Table { leases, nodes: _, used: _, high: _, serial: _, epoch: _, saved: _ } = move self;
+        let Table { leases, .. } = move self;
         for s in move leases {
             if let Slot.Live(k) = move s { let _ = consume(move k); }
         }

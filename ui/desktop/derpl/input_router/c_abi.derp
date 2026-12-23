@@ -56,7 +56,7 @@ fn store_capture(inout h: SeatHandle) {
     };
     if !same {
         let slot = inout h.capture;
-        if let Capture.Held(t) = move slot { let CaptureToken { surface: _, view: _, window: _ } = move t; }
+        if let Capture.Held(t) = move slot { let CaptureToken { .. } = move t; }
         if h.state.surface_capture != 0u64 || h.state.view_capture {
             slot = Capture.Held(CaptureToken { surface: h.state.surface_capture, view: h.state.view_capture, window: h.state.captured_window });
         } else { slot = Capture.Free; }

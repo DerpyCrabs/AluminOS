@@ -179,7 +179,7 @@ fn retire(inout f: Flight)
 ensures(match f { Flight.Idle => true, _ => false }) {
     match move f {
         Flight.Idle => {},
-        Flight.Sent(c) => { let CorbCommand { word: _, index: _ } = move c; },
+        Flight.Sent(c) => { let CorbCommand { .. } = move c; },
     }
     f = Flight.Idle;
 }
@@ -199,7 +199,9 @@ ensures(!result || (match d.flight { Flight.Idle => true, _ => false })) {
     retire(inout d.flight);
     stopped(inout d.stream);
     release(inout d.owner);
-    return true;
+    return (match d.owner { Owner.Empty => true, _ => false })
+    && (match d.stream { Stream.Stopped => true, _ => false })
+    && (match d.flight { Flight.Idle => true, _ => false });
 }
 
 pub fn quarantine(id: u64) -> bool can(LockLevel <= 2) {
@@ -431,8 +433,9 @@ ensures(match d.stream { Stream.Stopped => true, Stream.Active(l) => l.base == 0
     d.streaming = false;
     d.stopping = true;
     d.saved = result_io;
-    let b = base(d);
-    if b != 0u16 { return write(71u16, b, 1u8, 0u32); }
+    if let Stream.Active(stream) = d.stream {
+        if stream.base != 0u16 { return write(71u16, stream.base, 1u8, 0u32); }
+    }
     if d.request.op == STOP { return write(4u16, 0x20u16, 4u8, 0u32); }
     return result_io;
 }

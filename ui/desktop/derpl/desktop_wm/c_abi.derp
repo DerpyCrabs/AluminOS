@@ -284,7 +284,7 @@ pub fn dwm_merge(handle: u64, source: u64, target: u64) -> bool can(Alloc, LockL
 }
 
 @export("C")
-pub fn dwm_outputs(handle: u64, ptr: *Rect, n: usize, horizontal: bool) -> bool can(Alloc, LockLevel <= 1) {
+pub fn dwm_outputs(handle: u64, ptr: *Rect, n: usize, horizontal: bool) -> bool can(RawPtr, Alloc, LockLevel <= 1) {
     let list = input::[Rect](ptr, n) ?? return false;
     return desktop::[bool](handle, false, |inout d| {
             return configure(inout d, list, horizontal, false);
@@ -441,7 +441,7 @@ pub fn dwm_popup_height(handle: u64, view: u64, height: u32) -> bool can(Alloc, 
 }
 
 @export("C")
-pub fn dwm_publish_popup(handle: u64, view: u64, serial: u64, image: Surface, changes: *Rect, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+pub fn dwm_publish_popup(handle: u64, view: u64, serial: u64, image: Surface, changes: *Rect, n: usize) -> bool can(RawPtr, Alloc, LockLevel <= 1) {
     let list = input::[Rect](changes, n) ?? return false;
     return desktop::[bool](handle, false, |inout d| {
             return publish(inout d, view, serial, image, !ptr_is_null(changes), list);
@@ -550,7 +550,7 @@ pub fn dwm_direction(handle: u64, vertical: bool, forward: bool) -> u64 can(Allo
 
 // The snapshot is top first. Return -1 on failure, 0 if unchanged, 1 on commit.
 @export("C")
-pub fn dwm_restore_switch_order(handle: u64, order: *Candidate, n: usize, target: u64) -> i32 can(Alloc, LockLevel <= 1) {
+pub fn dwm_restore_switch_order(handle: u64, order: *Candidate, n: usize, target: u64) -> i32 can(RawPtr, Alloc, LockLevel <= 1) {
     let list = input::[Candidate](order, n) ?? return -1;
     return desktop::[i32](handle, -1i32, |inout d| {
             return restore(inout d, list, target);
@@ -565,7 +565,7 @@ pub fn dwm_switch(handle: u64, key: u32, state: u32) -> Outcome can(Alloc, LockL
 }
 
 @export("C")
-pub fn dwm_input(handle: u64, ptr: *Input, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+pub fn dwm_input(handle: u64, ptr: *Input, n: usize) -> bool can(RawPtr, Alloc, LockLevel <= 1) {
     let events = input::[Input](ptr, n) ?? return false;
     return desktop::[bool](handle, false, |inout d| {
             process_input(inout d, events);
@@ -639,7 +639,7 @@ pub fn dwm_route(handle: u64, id: u64, r: Route) -> bool can(Alloc, LockLevel <=
 
 // Return the next revision on commit and zero on rejection.
 @export("C")
-pub fn dwm_batch(handle: u64, version: u32, current: u64, expected: u64, ptr: *Command, n: usize) -> u64 can(Alloc, LockLevel <= 1) {
+pub fn dwm_batch(handle: u64, version: u32, current: u64, expected: u64, ptr: *Command, n: usize) -> u64 can(RawPtr, Alloc, LockLevel <= 1) {
     if version != 1 || current != expected || current == u64.MAX || n == 0 || n > 128 { return 0; }
     let commands = input::[Command](ptr, n) ?? return 0;
     return desktop::[u64](handle, 0u64, |inout d| {
@@ -651,7 +651,7 @@ pub fn dwm_batch(handle: u64, version: u32, current: u64, expected: u64, ptr: *C
 }
 
 @export("C")
-pub fn dwm_label(handle: u64, a: Place, wall: bool, out: *mut u8, capacity: usize) -> usize can(Alloc, LockLevel <= 1) {
+pub fn dwm_label(handle: u64, a: Place, wall: bool, out: *mut u8, capacity: usize) -> usize can(RawPtr, Alloc, LockLevel <= 1) {
     return desktop::[usize](handle, 0usize, |inout d| {
             let i = label(d, a, wall) ?? return 0usize;
             let n = d.labels.at[i].text.len();
@@ -693,9 +693,9 @@ pub fn dwm_anchor(handle: u64, clipboard: bool, take: bool) -> Point can(Alloc, 
 }
 
 @export("C")
-pub fn dwm_regions(handle: u64, id: u64, kind: u32, out: *mut Rect, n: usize) -> usize can(Alloc, LockLevel <= 1) {
+pub fn dwm_regions(handle: u64, id: u64, kind: u32, out: *mut Rect, n: usize) -> usize can(RawPtr, Alloc, LockLevel <= 1) {
     return desktop::[usize](handle, usize.MAX, |inout d| {
-            return regions(d, id, kind, out, n);
+            return trust(RawPtr) { regions(d, id, kind, out, n) };
         });
 }
 
@@ -731,7 +731,7 @@ pub fn dwm_composed(handle: u64) -> bool can(Alloc, LockLevel <= 1) {
 }
 
 @export("C")
-pub fn dwm_measure(handle: u64, ptr: *Rect, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+pub fn dwm_measure(handle: u64, ptr: *Rect, n: usize) -> bool can(RawPtr, Alloc, LockLevel <= 1) {
     let list = input::[Rect](ptr, n) ?? return false;
     return desktop::[bool](handle, false, |inout d| {
             return measure(inout d, list);
@@ -748,7 +748,7 @@ pub fn dwm_shell(handle: u64,
     controls: *Control,
     buttons: usize,
     changes: *Rect,
-    n: usize) -> bool can(Alloc, LockLevel <= 1) {
+    n: usize) -> bool can(RawPtr, Alloc, LockLevel <= 1) {
     let list = input::[Rect](changes, n) ?? return false;
     let interactive = input::[Rect](areas, count) ?? return false;
     let keys = input::[Control](controls, buttons) ?? return false;
@@ -758,7 +758,7 @@ pub fn dwm_shell(handle: u64,
 }
 
 @export("C")
-pub fn dwm_transient(handle: u64, image: Surface, offset: Point, view: Rect, clips: *Rect, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+pub fn dwm_transient(handle: u64, image: Surface, offset: Point, view: Rect, clips: *Rect, n: usize) -> bool can(RawPtr, Alloc, LockLevel <= 1) {
     let list = input::[Rect](clips, n) ?? return false;
     return desktop::[bool](handle, false, |inout d| {
             return transient(inout d, image, offset, view, list);
@@ -773,7 +773,7 @@ pub fn dwm_request(handle: u64, id: u64, view: u64, generation: u64, extent: Rec
 }
 
 @export("C")
-pub fn dwm_decorate(handle: u64, id: u64, view: u64, generation: u64, image: Surface, controls: *Control, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+pub fn dwm_decorate(handle: u64, id: u64, view: u64, generation: u64, image: Surface, controls: *Control, n: usize) -> bool can(RawPtr, Alloc, LockLevel <= 1) {
     let list = input::[Control](controls, n) ?? return false;
     return desktop::[bool](handle, false, |inout d| {
             return decorate(inout d, id, view, generation, image, list);
@@ -795,7 +795,7 @@ pub fn dwm_body(handle: u64,
     previous: u64,
     publication: u64,
     changes: *Rect,
-    n: usize) -> bool can(Alloc, LockLevel <= 1) {
+    n: usize) -> bool can(RawPtr, Alloc, LockLevel <= 1) {
     let list = input::[Rect](changes, n) ?? return false;
     return desktop::[bool](handle, false, |inout d| {
             return body(inout d, id, image, configure, previous, publication, (changes as usize) != 0, list);
@@ -811,7 +811,7 @@ pub fn dwm_browser(handle: u64,
     panes: *Layer,
     count: usize,
     changes: *Rect,
-    n: usize) -> bool can(Alloc, LockLevel <= 1) {
+    n: usize) -> bool can(RawPtr, Alloc, LockLevel <= 1) {
     let list = input::[Rect](changes, n) ?? return false;
     let items = input::[Layer](panes, count) ?? return false;
     return desktop::[bool](handle, false, |inout d| {
@@ -821,7 +821,7 @@ pub fn dwm_browser(handle: u64,
 
 // Quiet updates preserve geometry and damage. Key zero selects the body in this mode.
 @export("C")
-pub fn dwm_child(handle: u64, id: u64, layer: Layer, quiet: bool, changes: *Rect, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+pub fn dwm_child(handle: u64, id: u64, layer: Layer, quiet: bool, changes: *Rect, n: usize) -> bool can(RawPtr, Alloc, LockLevel <= 1) {
     let list = input::[Rect](changes, n) ?? return false;
     return desktop::[bool](handle, false, |inout d| {
             return child(inout d, id, layer, quiet, (changes as usize) != 0, list);
@@ -864,7 +864,7 @@ pub fn dwm_frozen(handle: u64, id: u64, index: usize) -> Layer can(Alloc, LockLe
 }
 
 @export("C")
-pub fn dwm_damaged(handle: u64, index: usize, ptr: *Rect, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+pub fn dwm_damaged(handle: u64, index: usize, ptr: *Rect, n: usize) -> bool can(RawPtr, Alloc, LockLevel <= 1) {
     let list = input::[Rect](ptr, n) ?? return false;
     return desktop::[bool](handle, false, |inout d| {
             let b = d.outputs.get(index) ?? return false;
@@ -874,7 +874,7 @@ pub fn dwm_damaged(handle: u64, index: usize, ptr: *Rect, n: usize) -> bool can(
 }
 
 @export("C")
-pub fn dwm_cpu_damage(old: Surface, previous: Bytes, image: Surface, current: Bytes, out: *mut Rect, n: usize) -> usize can(Alloc) {
+pub fn dwm_cpu_damage(old: Surface, previous: Bytes, image: Surface, current: Bytes, out: *mut Rect, n: usize) -> usize can(RawPtr, Alloc) {
     return cpu_damage(old, previous, image, current, out, n);
 }
 
@@ -882,16 +882,16 @@ pub fn dwm_cpu_damage(old: Surface, previous: Bytes, image: Surface, current: By
 pub fn dwm_cursor(x: u32, y: u32) -> u32 { return cursor(x, y); }
 
 @export("C")
-pub fn dwm_snapshot(handle: u64, id: u64, token: u64, next: u64, src: Bytes, dst: *mut u8, n: usize) -> usize can(Alloc, LockLevel <= 1) {
+pub fn dwm_snapshot(handle: u64, id: u64, token: u64, next: u64, src: Bytes, dst: *mut u8, n: usize) -> usize can(RawPtr, Alloc, LockLevel <= 1) {
     return desktop::[usize](handle, usize.MAX, |inout d| {
-            return snapshot(inout d, id, token, next, src, dst, n);
+            return trust(RawPtr) { snapshot(inout d, id, token, next, src, dst, n) };
         });
 }
 
 @export("C")
-pub fn dwm_outside(handle: u64, frame: Rect, b: Rect, out: *mut Rect, n: usize) -> usize can(Alloc, LockLevel <= 1) {
+pub fn dwm_outside(handle: u64, frame: Rect, b: Rect, out: *mut Rect, n: usize) -> usize can(RawPtr, Alloc, LockLevel <= 1) {
     return desktop::[usize](handle, usize.MAX, |inout d| {
-            return outside(d, frame, b, out, n);
+            return trust(RawPtr) { outside(d, frame, b, out, n) };
         });
 }
 

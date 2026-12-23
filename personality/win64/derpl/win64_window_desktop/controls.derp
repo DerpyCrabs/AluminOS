@@ -10,6 +10,7 @@ pub struct ControlReply {
 }
 pub fn blank() -> ControlReply { return ControlReply { rect: Rect { ..default }, ..default }; }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Control {
     pub kind: u32, pub id: u64, pub subclass: u64, pub key: u64, pub data: u64,
     text: Vec[u16], lines: Vec[usize], undo: Vec[u16], saved: bool, modified: bool,
@@ -23,12 +24,6 @@ impl Control {
         return Control { kind: kind, id: id, subclass: 0, key: 0, data: 0, text: Vec::[u16].new(), lines: Vec::[usize].new(),
             undo: Vec::[u16].new(), saved: false, modified: false, anchor: 0, caret: 0, first: 0, limit: 0x7ffffffe,
             handle: 0, font: 0, area: Rect { right: b.width, bottom: b.height, ..default }, margins: 0, scroll: 0, checked: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Control { text, lines, undo, kind: _, id: _, subclass: _, key: _, data: _, saved: _, modified: _, anchor: _, caret: _, first: _, limit: _, handle: _, font: _, area: _, margins: _, scroll: _, checked: _ } = move self;
-        (move text).dispose();
-        (move lines).dispose();
-        (move undo).dispose();
     }
     fn count(self) -> usize { return max(1usize, self.lines.len()); }
     fn line(self, pos: usize) -> usize {

@@ -79,13 +79,10 @@ fn rounded_advance(value: f32, scale: f32) -> f32 {
 fn hit(l: Row, pos: u32, len: u32, x: f32, width: f32, ox: f32, oy: f32) -> Hit {
     return Hit { pos: pos, length: len, left: ox + l.x + x, top: oy + l.y, width: width, height: l.height, ..default };
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Cache { glyphs: Vec[Glyph], rows: Vec[Row], pub metrics: Metrics, pub minimum: f32, revision: u64 }
 impl Cache {
     pub fn new() -> Cache { return Cache { glyphs: Vec::[Glyph].new(), rows: Vec::[Row].new(), metrics: Metrics { ..default }, minimum: 0.0, revision: 0 }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Cache { glyphs, rows, metrics: _, minimum: _, revision: _ } = move self;
-        (move glyphs).dispose(); (move rows).dispose();
-    }
     pub fn invalidate(inout self) { self.revision = 0; }
     pub fn measure(inout self, t: Text, fonts: Catalog) -> i32 can(Alloc) {
         if self.revision == fonts.revision && self.revision != 0 { return OK; }

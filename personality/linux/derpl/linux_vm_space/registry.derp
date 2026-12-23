@@ -22,6 +22,7 @@ fn before(a: LvmKey, b: LvmKey) -> bool {
     return a.len < b.len;
 }
 struct StackSlot { id: u64, base: u64, mask: u64 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Registry {
     pub spaces: LinearVec[Space], stacks: Vec[StackSlot], cache: OrderedMap[LvmKey, LvmEntry],
 }
@@ -30,10 +31,6 @@ impl Registry {
         return Registry { spaces: LinearVec::[Space].new(), stacks: Vec::[StackSlot].new(), cache: OrderedMap::[LvmKey, LvmEntry].new(before) };
     }
     pub fn empty(self) -> bool { return self.spaces.is_empty() && self.stacks.is_empty() && self.cache.len() == 0; }
-    pub fn dispose(own self) can(Alloc) {
-        let Registry { spaces, stacks, cache } = move self;
-        (move spaces).dispose(); (move stacks).dispose(); (move cache).dispose();
-    }
     pub fn index(self, pid: u64) -> Option[usize] {
         for i in 0usize..self.spaces.len() { if self.spaces.at[i].pid == pid { return Some(i); } }
         return None;

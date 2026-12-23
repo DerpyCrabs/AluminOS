@@ -123,7 +123,7 @@ pub fn e4m_mux_new(dev: Device) -> *mut u8 can(Alloc) {
     let owner = MuxOwner.create(dev); return (move owner).publish();
 }
 @export("C")
-pub fn e4m_mux_destroy(h: *mut u8) can(Alloc) {
+pub fn e4m_mux_destroy(h: *mut u8) can(RawPtr, Alloc) {
     let owner = MuxOwner { address: h as usize }; (move owner).dispose();
 }
 fn locate(p: *mut Mux, id: u64) -> usize {
@@ -160,7 +160,7 @@ fn create(p: *mut Mux, client: Client, fg: bool, start: u64, len: u64) -> Lane c
     }
 }
 @export("C")
-pub fn e4m_open(h: *mut u8, client: Client, foreground: bool) -> Lane can(Alloc) {
+pub fn e4m_open(h: *mut u8, client: Client, foreground: bool) -> Lane can(RawPtr, Alloc) {
     let p = mux(h);
     trust(RawPtr) {
         if p as usize == 0 || (*p).failed != 0 || (*p).batch.phase != IDLE { return missing(STATE); }
@@ -189,7 +189,7 @@ pub struct Ahead { pub lane: Lane, pub remaining: Range, pub retained: bool = fa
 // Each returned lane needs a snapshot. On a failed snapshot close that
 // lane and stop. A covered chunk is retained without starting another read.
 @export("C")
-pub fn e4m_ahead(h: *mut u8, demand: u64, tail: Range) -> Ahead can(Alloc) {
+pub fn e4m_ahead(h: *mut u8, demand: u64, tail: Range) -> Ahead can(RawPtr, Alloc) {
     let p = mux(h);
     let id = locate(p, demand);
     var result = Ahead { lane: missing(OK), remaining: Range { ..default }, ..default };
@@ -233,7 +233,7 @@ fn remove_lane(p: *mut Mux, i: usize) can(Alloc) {
     }
 }
 @export("C")
-pub fn e4m_close(h: *mut u8, lane: u64) -> u32 can(Alloc) {
+pub fn e4m_close(h: *mut u8, lane: u64) -> u32 can(RawPtr, Alloc) {
     let p = mux(h); let id = locate(p, lane);
     trust(RawPtr) {
         if id == 0 || (*p).batch.phase != IDLE { return STATE; }
@@ -247,7 +247,7 @@ pub fn e4m_close(h: *mut u8, lane: u64) -> u32 can(Alloc) {
     }
 }
 @export("C")
-pub fn e4m_cancel(h: *mut u8, inode: u32, all: bool) -> u32 can(Alloc) {
+pub fn e4m_cancel(h: *mut u8, inode: u32, all: bool) -> u32 can(RawPtr, Alloc) {
     let p = mux(h);
     trust(RawPtr) {
         if p as usize == 0 || (*p).batch.phase != IDLE { return STATE; }
@@ -266,7 +266,7 @@ pub fn e4m_cancel(h: *mut u8, inode: u32, all: bool) -> u32 can(Alloc) {
 // Iterate a single advance pass in descending index order, demand before
 // background. Closing the current lane leaves all lower indices valid.
 @export("C")
-pub fn e4m_lane(h: *mut u8, index: usize) -> Lane {
+pub fn e4m_lane(h: *mut u8, index: usize) -> Lane can(RawPtr) {
     let p = mux(h);
     trust(RawPtr) {
         if p as usize == 0 || index >= (*p).lanes.len() { return missing(STATE); }
@@ -279,7 +279,7 @@ pub struct MuxState {
     pub file: bool = false, pub polling: bool = false, pub activate: bool = false, pub release: bool = false, pub error: u32 = 0
 }
 @export("C")
-pub fn e4m_mux_state(h: *mut u8, client: Client) -> MuxState {
+pub fn e4m_mux_state(h: *mut u8, client: Client) -> MuxState can(RawPtr) {
     let p = mux(h);
     if p as usize == 0 { return MuxState { error: STATE, ..default }; }
     trust(RawPtr) {
@@ -312,7 +312,7 @@ fn lower(p: *mut Mux, block: u64) -> usize {
     }
 }
 @export("C")
-pub fn e4m_overlay(h: *mut u8, block: u64, data: Bytes) -> u32 can(Alloc) {
+pub fn e4m_overlay(h: *mut u8, block: u64, data: Bytes) -> u32 can(RawPtr, Alloc) {
     let p = mux(h);
     trust(RawPtr) {
         if p as usize == 0 || (*p).batch.phase != IDLE { return STATE; }
@@ -386,14 +386,14 @@ fn unsent(p: *mut Mux) -> bool {
     return false;
 }
 @export("C")
-pub fn e4m_channel(h: *mut u8, lane: u64, class: u32, pending: bool) -> u32 {
+pub fn e4m_channel(h: *mut u8, lane: u64, class: u32, pending: bool) -> u32 can(RawPtr) {
     let id = locate(mux(h), lane);
     if id == 0 || class > SPECULATIVE { return STATE; }
     trust(RawPtr) { (*channel(id)).class = class; (*channel(id)).pending = pending; }
     return OK;
 }
 @export("C")
-pub fn e4m_channel_ready(h: *mut u8, lane: u64) -> u32 {
+pub fn e4m_channel_ready(h: *mut u8, lane: u64) -> u32 can(RawPtr) {
     let id = locate(mux(h), lane);
     if id == 0 { return STATE; }
     trust(RawPtr) {
@@ -407,7 +407,7 @@ pub fn e4m_channel_ready(h: *mut u8, lane: u64) -> u32 {
 // bytes from enqueue until acceptance, terminal error or lane teardown.
 // The device borrows the submission view only until its result.
 @export("C")
-pub fn e4m_enqueue(h: *mut u8, input: Request) -> u32 can(Alloc) {
+pub fn e4m_enqueue(h: *mut u8, input: Request) -> u32 can(RawPtr, Alloc) {
     let p = mux(h);
     trust(RawPtr) {
         if p as usize == 0 || (*p).batch.phase != IDLE { return STATE; }
@@ -544,7 +544,7 @@ fn choose(p: *mut Mux) -> usize {
 // offered request. A zero kind ends submission, including on failure.
 // Commit the device batch exactly once and pass its result to e4m_commit.
 @export("C")
-pub fn e4m_next(h: *mut u8, result: u32) -> Request can(Alloc) {
+pub fn e4m_next(h: *mut u8, result: u32) -> Request can(RawPtr, Alloc) {
     let p = mux(h);
     trust(RawPtr) {
         if p as usize == 0 { return idle(STATE); }
@@ -576,7 +576,7 @@ pub fn e4m_next(h: *mut u8, result: u32) -> Request can(Alloc) {
     }
 }
 @export("C")
-pub fn e4m_commit(h: *mut u8, result: u32) -> u32 {
+pub fn e4m_commit(h: *mut u8, result: u32) -> u32 can(RawPtr) {
     let p = mux(h);
     trust(RawPtr) {
         if p as usize == 0 || (*p).batch.phase != COMMIT_BATCH { return STATE; }
@@ -597,7 +597,7 @@ fn matches(r: Request, done: Request) -> bool {
     return done.data.valid() && done.data.len == (r.sectors as usize) * 512;
 }
 @export("C")
-pub fn e4m_fail(h: *mut u8, error: u32) {
+pub fn e4m_fail(h: *mut u8, error: u32) can(RawPtr) {
     let p = mux(h);
     trust(RawPtr) { if p as usize != 0 && (*p).failed == 0 { (*p).failed = error; } }
 }
@@ -608,7 +608,7 @@ pub fn e4m_fail(h: *mut u8, error: u32) {
 // lane teardown only if retained is true. No borrowed read pointer is saved.
 // Cancelled lanes retire only after their last flight.
 @export("C")
-pub fn e4m_complete(h: *mut u8, done: Request) -> Route can(Alloc) {
+pub fn e4m_complete(h: *mut u8, done: Request) -> Route can(RawPtr, Alloc) {
     let p = mux(h);
     trust(RawPtr) {
         if p as usize == 0 || (*p).batch.phase != IDLE { return Route { error: STATE, ..default }; }
@@ -646,7 +646,7 @@ pub fn e4m_complete(h: *mut u8, done: Request) -> Route can(Alloc) {
 // Only a read with buffer zero transfers data. Release once after use,
 // independently of lane and mux lifetime. Submission views are borrowed.
 @export("C")
-pub fn e4m_poll(h: *mut u8, lane: u64) -> Request can(Alloc) {
+pub fn e4m_poll(h: *mut u8, lane: u64) -> Request can(RawPtr, Alloc) {
     let id = locate(mux(h), lane);
     if id == 0 { return idle(STATE); }
     trust(RawPtr) {
@@ -669,7 +669,7 @@ pub fn e4m_wait(ready: bool, error: u32) -> Progress {
 // If arm is set, call device.prepare_wait and classify it with e4m_wait.
 // Never park on this intermediate indication alone.
 @export("C")
-pub fn e4m_progress(h: *mut u8) -> Progress {
+pub fn e4m_progress(h: *mut u8) -> Progress can(RawPtr) {
     let p = mux(h);
     let ready = Progress { state: READY, ..default };
     trust(RawPtr) {
@@ -703,7 +703,7 @@ pub struct Advance { pub lane: Lane, pub cursor: usize = 0, pub background: bool
 // cursor and phase after one nested reader poll. Stop at a demand result
 // or a zero lane ID. A completed lane can be closed before continuing.
 @export("C")
-pub fn e4m_advance(h: *mut u8, cursor: usize, background_pass: bool) -> Advance {
+pub fn e4m_advance(h: *mut u8, cursor: usize, background_pass: bool) -> Advance can(RawPtr) {
     let p = mux(h);
     trust(RawPtr) {
         if p as usize == 0 { return Advance { lane: missing(STATE), ..default }; }

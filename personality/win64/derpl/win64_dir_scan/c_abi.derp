@@ -84,9 +84,7 @@ ensures(result <= MAX_SCANS) {
 
 @max_stack(4096)
 fn retire_lease(own lease: ScanLease) {
-    let ScanLease {
-        kind: _, owner_key: _, gen: _, handle: _, index: _, total: _, has_pattern: _, first_scan: _,
-    } = move lease;
+    let ScanLease { .. } = move lease;
 }
 
 @max_stack(4096)

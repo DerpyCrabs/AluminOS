@@ -81,16 +81,13 @@ impl Style {
 struct Span { start: u32, value: Style }
 @repr(C)
 pub struct Property { pub status: i32 = 0, pub start: u32 = 0, pub length: u32 = 0, pub value: u64 = 0 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Text {
     pub settings: Settings, pub base: Style, pub units: Vec[u16], names: Vec[usize], pool: Vec[u16], spans: Vec[Span],
 }
 impl Text {
     pub fn new() -> Text {
         return Text { settings: Settings { ..default }, base: Style { ..default }, units: Vec::[u16].new(), names: Vec::[usize].new(), pool: Vec::[u16].new(), spans: Vec::[Span].new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Text { settings: _, base: _, units, names, pool, spans } = move self;
-        (move units).dispose(); (move names).dispose(); (move pool).dispose(); (move spans).dispose();
     }
     fn intern(inout self, s: Slice[u16]) -> Option[usize] can(Alloc) {
         for i in 0usize..self.names.len() { if same(self.name(i), s, false) { return Some(i); } }

@@ -7,7 +7,7 @@ pub linear struct RenderLease { ticket: u64, owner: u64, reserved: u32 }
 enum Grant { Free, Held(RenderLease) }
 impl Grant {
     pub fn dispose(own self) {
-        if let Grant.Held(l) = move self { let RenderLease { ticket: _, owner: _, reserved: _ } = move l; }
+        if let Grant.Held(l) = move self { let RenderLease { .. } = move l; }
     }
 }
 @repr(C)
@@ -66,8 +66,7 @@ impl Stream {
             serial: 0, time: Timing { rate: Rate { ..default }, candidate: Rate { ..default }, ..default }, receipts: Vec::[Receipt].new(), signaling: Vec::[u64].new() };
     }
     pub fn dispose(own self) can(Alloc) {
-        let Stream { id: _, pid: _, refs: _, wave: _, queue, format: _, info: _, guest: _, channels: _, fenced: _, closing: _,
-            pcm, head: _, grant, serial: _, time: _, receipts, signaling } = move self;
+        let Stream { queue, pcm, grant, receipts, signaling, .. } = move self;
         (move pcm).dispose(); (move queue).dispose(); (move grant).dispose();
         (move receipts).dispose(); (move signaling).dispose();
     }

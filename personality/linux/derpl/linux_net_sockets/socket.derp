@@ -10,15 +10,13 @@ pub struct Options {
     pub snd: usize = LIMIT, pub rcv: usize = LIMIT, reuse: u32 = 0, keep: u32 = 0, delay: u32 = 0,
     broadcast: u32 = 0, passcred: u32 = 0, share: u32 = 0, priority: u32 = 0, low: u32 = 1,
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Listener { pub active: bool, pub backlog: usize, pub queue: Vec[u64] }
 impl Listener {
     fn new() -> Listener { return Listener { active: false, backlog: 0, queue: Vec::[u64].new() }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Listener { active: _, backlog: _, queue } = move self;
-        (move queue).dispose();
-    }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Socket {
     pub id: u64, pub family: u32, pub kind: u32, pub flags: u32, pub owner: Cred, pub remote: Cred,
     pub addr: Address, pub dest: Address, pub peer: u64, pub pending: bool, pub paired: bool,
@@ -47,14 +45,6 @@ impl Socket {
         return Socket { id: id, family: family, kind: kind, flags: ty & FLAGS, owner: who, remote: Cred { ..default },
             addr: addr, dest: dest, peer: 0, pending: false, paired: false, listener: Listener.new(), opts: opts, error: 0,
             rd: false, wr: false, eof: false, broken: false, gone: false, rx: Queue.new(), tcp: Tcp.new(), queries: LinearVec::[Query].new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Socket { id: _, family: _, kind: _, flags: _, owner: _, remote: _, addr: _, dest: _, peer: _, pending: _, paired: _,
-            listener, opts: _, error: _, rd: _, wr: _, eof: _, broken: _, gone: _, rx, tcp, queries } = move self;
-        (move listener).dispose();
-        (move rx).dispose();
-        (move tcp).dispose();
-        (move queries).dispose();
     }
     pub fn attach(inout self, peer: u64, addr: Address, who: Cred) {
         self.peer = peer;

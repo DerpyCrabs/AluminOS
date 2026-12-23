@@ -1,21 +1,13 @@
 import common.{ WrcResult, ok, pair, fail, bytes, copy_out, compare };
 import std.alloc.vec.{ LinearVec, Vec };
 
+@derive(std.core.dispose.Dispose)
 linear struct Atom { id: u32, refs: u32, name: Vec[u8] }
-impl Atom {
-    pub fn dispose(own self) can(Alloc) {
-        let Atom { id: _, refs: _, name } = move self;
-        (move name).dispose();
-    }
-}
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Atoms { entries: LinearVec[Atom], next: u32 }
 impl Atoms {
     pub fn new() -> Atoms { return Atoms { entries: LinearVec::[Atom].new(), next: 0xc000 }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Atoms { entries, next: _ } = move self;
-        (move entries).dispose();
-    }
     fn index(self, id: u32) -> Option[usize] {
         for i in 0usize..self.entries.len() { if self.entries.at[i].id == id { return Some(i); } }
         return None;
@@ -80,6 +72,7 @@ pub struct WrcGraphics {
     pub kind: u32 = 0, pub id: u64 = 0, pub parent: u64 = 0, pub native: u64 = 0, pub refs: u32 = 0
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Gui {
     windows: Vec[WrcWindow], hooks: Vec[Hook], carets: Vec[WrcCaret], dcs: Vec[Dc],
     pumps: Vec[WrcPump], graphics: Vec[WrcGraphics], serial: u64, generation: u64
@@ -88,11 +81,6 @@ impl Gui {
     pub fn new() -> Gui {
         return Gui { windows: Vec::[WrcWindow].new(), hooks: Vec::[Hook].new(), carets: Vec::[WrcCaret].new(),
             dcs: Vec::[Dc].new(), pumps: Vec::[WrcPump].new(), graphics: Vec::[WrcGraphics].new(), serial: 0, generation: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Gui { windows, hooks, carets, dcs, pumps, graphics, serial: _, generation: _ } = move self;
-        (move windows).dispose(); (move hooks).dispose(); (move carets).dispose();
-        (move dcs).dispose(); (move pumps).dispose(); (move graphics).dispose();
     }
     fn window(self, hwnd: u64) -> Option[usize] {
         for i in 0usize..self.windows.len() { if self.windows.as_slice()[i].hwnd == hwnd { return Some(i); } }

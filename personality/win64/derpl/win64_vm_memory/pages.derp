@@ -24,6 +24,7 @@ fn append(inout dst: Vec[Span], lo: u64, hi: u64, access: u32, dynamic: bool) ca
     }
     let _ = dst.push(Span { lo: lo, hi: hi, access: access, dynamic: dynamic });
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Reservation {
     pub base: u64, pub size: u64, pub initial: u32, pub kind: u32, pub charged: u64,
     pub lazy: bool, retained: bool, pub reusable: bool, pub slab: bool, pub cached: bool, pub dirty: u64, pub stamp: u64,
@@ -38,11 +39,6 @@ impl Reservation {
             lazy: lazy, retained: reusable && !lazy, reusable: reusable, slab: slab, cached: false, dirty: 0, stamp: 0, spans: move spans, chunks: Vec::[u64].new(), bits: move bits };
         r.reset(n, initial);
         return Ok(move r);
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Reservation { base: _, size: _, initial: _, kind: _, charged: _, lazy: _, retained: _, reusable: _, slab: _, cached: _, dirty: _, stamp: _, spans, chunks, bits } = move self;
-        (move spans).dispose();
-        (move chunks).dispose(); (move bits).dispose();
     }
     pub fn reset(inout self, n: u64, p: u32) can(Alloc) {
         self.spans.clear();

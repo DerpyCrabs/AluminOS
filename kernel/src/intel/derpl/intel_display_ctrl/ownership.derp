@@ -82,7 +82,7 @@ fn change(inout bank: Registry, key: u64, op: u32, original: u32, m: Mode) -> bo
         },
         Phase.Draining(w) => {
             if op != FINISH { slot = Phase.Draining(move w); return false; }
-            let WellLease { owned: _, refs: _ } = move w;
+            let WellLease { .. } = move w;
             slot = Phase.Free;
         },
     }

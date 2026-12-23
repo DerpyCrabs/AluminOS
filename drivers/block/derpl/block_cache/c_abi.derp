@@ -46,7 +46,7 @@ fn release(id: usize, remove: bool) can(Alloc, LockLevel <= 1) {
             }
             return 0usize;
         });
-    if retired != 0 { free_typed::[Slot](trust(RawPtr) { retired as *mut Slot }); }
+    if retired != 0 { trust(RawPtr) { free_typed::[Slot](retired as *mut Slot); } }
 }
 fn access[T](id: usize, missing: T, f: inout scoped fn(inout CacheOwner) -> T can(Alloc)) -> T can(Alloc, LockLevel <= 1) {
     let addr = take(id);
@@ -69,7 +69,7 @@ pub fn bc_open(host: BcHost, dirty: usize, clean: usize) -> usize can(Alloc, Loc
     let p = alloc_typed::[CacheOwner](1);
     if ptr_is_null(p as *mut u8) { (move owner).dispose(); return 0; }
     let slot = alloc_typed::[Slot](1);
-    if ptr_is_null(slot as *mut u8) { free_typed::[CacheOwner](p); (move owner).dispose(); return 0; }
+    if ptr_is_null(slot as *mut u8) { trust(RawPtr) { free_typed::[CacheOwner](p); } (move owner).dispose(); return 0; }
     trust(RawPtr) { *p = move owner; }
     HEAD.with::[()](|inout head| {
             trust(RawPtr) { *slot = Slot { id: id, next: head, active: false, address: p as usize }; }
@@ -93,7 +93,7 @@ pub fn bc_close(id: usize, discard: bool) -> u32 can(Alloc, LockLevel <= 1) {
     }
     release(id, true);
     let owner = trust(RawPtr) { move *p };
-    free_typed::[CacheOwner](p);
+    trust(RawPtr) { free_typed::[CacheOwner](p); }
     (move owner).dispose();
     return 0;
 }

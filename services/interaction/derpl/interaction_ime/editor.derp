@@ -49,6 +49,7 @@ impl Seat {
 }
 
 struct Range { start: usize, end: usize }
+@derive(std.core.dispose.Dispose)
 pub linear struct Editor {
     pub id: usize, pub client: usize, generation: usize,
     text: Vec[u8], caret: usize, anchor: usize, preedit: StrBuf, captured: Range,
@@ -59,11 +60,6 @@ impl Editor {
         try text.extend_from_slice(s) else |e| { (move text).dispose(); return Err(CAPACITY); }
         return Ok(Editor { id: id, client: client, generation: 0, text: move text, caret: s.len(), anchor: s.len(),
                 preedit: StrBuf.new(), captured: Range { start: 0, end: 0 } });
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Editor { id: _, client: _, generation: _, text, caret: _, anchor: _, preedit, captured: _ } = move self;
-        (move text).dispose();
-        (move preedit).dispose();
     }
     pub fn attach(inout self, generation: usize) {
         self.generation = generation;

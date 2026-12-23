@@ -20,13 +20,8 @@ pub struct WrcFiber {
 struct Slot { live: bool, callback: u64 }
 struct Cell { tid: u64, fiber: u64, index: usize, value: u64 }
 struct Work { tid: u64, callback: u64, value: u64 }
+@derive(std.core.dispose.Dispose)
 linear struct Worker { state: WrcThread, context: Vec[u8], apcs: Vec[Work] }
-impl Worker {
-    pub fn dispose(own self) can(Alloc) {
-        let Worker { state: _, context, apcs } = move self;
-        (move context).dispose(); (move apcs).dispose();
-    }
-}
 
 const TLS: usize = 1088usize;
 const FLS: usize = 128usize;
@@ -39,6 +34,7 @@ fn index_of(slot: u32, fls: bool) -> Option[usize] {
     return Some(slot as usize);
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Threads {
     workers: LinearVec[Worker], fibers: Vec[WrcFiber], slots: Vec[Slot], cells: Vec[Cell], cleanup: Vec[Work]
 }
@@ -47,11 +43,6 @@ impl Threads {
     pub fn new() -> Threads {
         return Threads { workers: LinearVec::[Worker].new(), fibers: Vec::[WrcFiber].new(), slots: Vec::[Slot].new(),
             cells: Vec::[Cell].new(), cleanup: Vec::[Work].new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Threads { workers, fibers, slots, cells, cleanup } = move self;
-        (move workers).dispose(); (move fibers).dispose(); (move slots).dispose();
-        (move cells).dispose(); (move cleanup).dispose();
     }
     fn worker(self, tid: u64) -> Option[usize] {
         for i in 0usize..self.workers.len() { if self.workers.at[i].state.tid == tid { return Some(i); } }

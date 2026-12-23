@@ -86,7 +86,7 @@ impl CacheOwner {
                 fua: message(0), barrier: Fence.Idle, reads: Vec::[Read].new(), ..default });
     }
     pub fn dispose(own self) can(Alloc) {
-        let CacheOwner { host, limit: _, class: _, stats: _, clean, pending, dirty, flight, fua, fua_sent: _, barrier, reads } = move self;
+        let CacheOwner { host, clean, pending, dirty, flight, fua, barrier, reads, .. } = move self;
         for i in 0usize..reads.len() {
             host.release(reads.at[i].plan.buf);
             host.drop_dma(reads.at[i].dma);

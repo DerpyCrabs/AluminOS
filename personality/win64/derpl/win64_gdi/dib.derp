@@ -126,17 +126,13 @@ pub fn convert_bgra32_row_to_dib(src: Slice[u32], dst: MutSlice[u8], f: DibForma
     return true;
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Surface {
     pub w: i32, pub h: i32, pub data: Vec[u32], pub meta: DibSectionMeta, pub palette: Vec[u32],
 }
 impl Surface {
     pub fn empty() -> Surface {
         return Surface { w: 0, h: 0, data: Vec::[u32].new(), meta: DibSectionMeta { format: DibFormat { ..default }, ..default }, palette: Vec::[u32].new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Surface { w: _, h: _, data, meta: _, palette } = move self;
-        (move data).dispose();
-        (move palette).dispose();
     }
     pub fn resize(inout self, w: i32, h: i32) -> bool can(Alloc) {
         let count = validate_surface_dims(w, h);

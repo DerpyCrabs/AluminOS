@@ -12,10 +12,9 @@ import std.core.math.{ sqrt_f64, floor_f64, ceil_f64 };
 @extern("C") fn memset(dst: *mut u8, val: i32, n: usize) -> *mut u8;
 
 pub enum PaintError { Invalid, Allocation, Missing }
+@derive(std.core.dispose.Dispose)
 pub linear struct PixelBuffer { pub width: usize, pub height: usize, pub argb: Vec[u32] }
 impl PixelBuffer {
-    pub fn dispose(own self) can(Alloc) { let PixelBuffer { width: _, height: _, argb } = move self;
-        (move argb).dispose(); }
     // Keep this buffer in sync with one surface, starting with render().
     pub fn update(inout self, frame: SceneFrame, inout text: TextEngine, images: Slice[u8]) -> Result[(), PaintError] can(Alloc, Ffi) {
         let (w, h) = match frame.viewport.physical(frame.scale) { Some(v) => v, None => return Err(PaintError.Invalid) };

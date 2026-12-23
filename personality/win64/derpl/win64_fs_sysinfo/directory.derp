@@ -4,17 +4,11 @@ import std.core.text.{ slice_eq, slice_trim, slice_contains, slice_starts_with }
 import wire.{ WfsOutput, WfsResult, fail, dupe, zeros, done, encode, put };
 import files.{ WfsMeta, file_info };
 import paths.{ matches, lock_key };
+@derive(std.core.dispose.Dispose)
 linear struct Item { name: StrBuf, meta: WfsMeta }
-impl Item {
-    pub fn dispose(own self) can(Alloc) { let Item { name, meta: _ } = move self;
-        (move name).dispose(); }
-}
+@derive(std.core.dispose.Dispose)
 pub linear struct Iteration { pid: u32, scan: u64, owner: u64, dir: StrBuf, pattern: StrBuf, items: LinearVec[Item] }
 impl Iteration {
-    pub fn dispose(own self) can(Alloc) {
-        let Iteration { pid: _, scan: _, owner: _, dir, pattern, items } = move self;
-        (move dir).dispose(); (move pattern).dispose(); (move items).dispose();
-    }
     fn next(self, index: usize, wide: bool, first: bool, class: u32, single: bool, out: WfsOutput) -> WfsResult can(Alloc) {
         let pat = self.pattern.as_slice();
         let filtered = pat.len() != 0 && !slice_eq(pat, "*") && !slice_eq(pat, "*.*");
@@ -121,21 +115,13 @@ fn relative(dir: Slice[u8], key: Slice[u8], subtree: bool) -> usize {
 pub struct WfsWatch {
     pub handle: u64, pub over: u64, pub routine: u64, pub buffer: u64, pub len: u32, pub tid: u32, pub filter: u32, pub subtree: bool
 }
+@derive(std.core.dispose.Dispose)
 linear struct Watch { pid: u32, request: WfsWatch, key: StrBuf, ready: bool, error: u32, result: StrBuf }
-impl Watch {
-    pub fn dispose(own self) can(Alloc) {
-        let Watch { pid: _, request: _, key, ready: _, error: _, result } = move self;
-        (move key).dispose(); (move result).dispose();
-    }
-}
+@derive(std.core.dispose.Dispose)
 pub linear struct Directories { scans: LinearVec[Iteration], watches: LinearVec[Watch] }
 impl Directories {
     pub fn new() -> Directories {
         return Directories { scans: LinearVec::[Iteration].new(), watches: LinearVec::[Watch].new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Directories { scans, watches } = move self;
-        (move scans).dispose(); (move watches).dispose();
     }
     fn scan(self, pid: u32, id: u64) -> Result[usize, u32] {
         for i in 0usize..self.scans.len() { if self.scans.at[i].pid == pid && self.scans.at[i].scan == id { return Ok(i); } }

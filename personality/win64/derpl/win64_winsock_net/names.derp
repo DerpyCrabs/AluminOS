@@ -110,15 +110,12 @@ pub struct WwsHints {
     pub kind: u32 = 0, pub flags: u32 = 0, pub family: u32 = 0, pub socket_type: u32 = 0, pub protocol: u32 = 0,
     pub wide: bool = false, pub node_null: bool = false, pub service_null: bool = false
 }
+@derive(std.core.dispose.Dispose)
 linear struct Query {
     id: u64, pid: u32, hints: WwsHints, service: u16, host: Vec[u8], ips: Vec[u32], ip6: [u8; 16],
     generation: u64, code: u32, consumed: bool, deadline: u64, server: u32, started: bool, cancelled: bool
 }
 impl Query {
-    pub fn dispose(own self) can(Alloc) {
-        let Query { id: _, pid: _, hints: _, service: _, host, ips, ip6: _, generation: _, code: _, consumed: _, deadline: _, server: _, started: _, cancelled: _ } = move self;
-        (move host).dispose(); (move ips).dispose();
-    }
     fn label(inout self, name: Slice[u8]) -> Result[(), u32] can(Alloc) {
         let short = name[..min(name.len(), 255)];
         self.host.clear();
@@ -230,10 +227,10 @@ impl Query {
 @repr(C)
 pub struct WwsDns { pub id: u64 = 0, pub pid: u32 = 0, pub server: u32 = 0, pub length: usize = 0, pub cancel: bool = false, pub started: bool = false }
 struct Block { pid: u32, tid: u32, kind: u32, base: u64 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Directory { queries: LinearVec[Query], next: u64, blocks: Vec[Block] }
 impl Directory {
     pub fn new() -> Directory { return Directory { queries: LinearVec::[Query].new(), blocks: Vec::[Block].new(), next: 0x4e000000 }; }
-    pub fn dispose(own self) can(Alloc) { let Directory { queries, blocks, next: _ } = move self; (move queries).dispose(); (move blocks).dispose(); }
     // Each ADDRINFO chain uses one guest allocation. Thread-local records are reused.
     pub fn block(inout self, pid: u32, tid: u32, kind: u32, base: u64) -> WwsResult can(Alloc) {
         if kind > 3 { return err(87); }

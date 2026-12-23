@@ -63,7 +63,7 @@ static G_SHARED_EMBED_FONTS: SpinMutex[SharedEmbedFonts] = SpinMutex::[SharedEmb
     });
 
 @export("C")
-pub fn rune_register_font(slot: u32, data: *u8, len: usize) -> bool {
+pub fn rune_register_font(slot: u32, data: *u8, len: usize) -> bool can(RawPtr) {
     if slot >= 16u32 || ptr_is_null(data) || len == 0usize || len > i64.MAX as usize { return false; }
     var g = G_SHARED_EMBED_FONTS.lock();
     defer (move g).unlock();
@@ -125,7 +125,7 @@ impl Fonts {
         return Ok(face);
     }
     pub fn dispose(own self) can(Alloc, Ffi) {
-        let Fonts { lib, faces, cache, cache_idx, bytes: _, tick: _ } = move self;
+        let Fonts { lib, faces, cache, cache_idx, .. } = move self;
         for i in 0usize..cache.len() { free(cache.as_slice()[i].data); }
         (move cache).dispose();
         (move cache_idx).dispose();

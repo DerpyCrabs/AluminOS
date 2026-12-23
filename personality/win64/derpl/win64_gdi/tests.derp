@@ -94,7 +94,7 @@ fn stock_dc_and_snapshot() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wgdi_get_object_type(dc), 0u32);
 }
 @test
-fn canonical_bands() can(Alloc, Panic, LockLevel <= 1) {
+fn canonical_bands() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wgdi_shutdown();
     let boxes = [rect(0, 0, 2, 4), rect(1, 0, 4, 2), rect(2, 2, 4, 4)];
     let a = wgdi_ext_create_region(trust(RawPtr) { raw_ptr(boxes[0]) }, 3);
@@ -443,7 +443,7 @@ fn dib_section_sync_and_object_info() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wgdi_delete_object(h).bits_ptr, 0xdeadbeefu64);
 }
 @test
-fn reset_drains_all_live_sections() can(Alloc, Panic, LockLevel <= 1) {
+fn reset_drains_all_live_sections() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let _ = start(1, 1);
     defer wgdi_shutdown();
     let f = fmt(1, -1, 32);
@@ -639,7 +639,7 @@ fn mirrored_self_copy_and_clip() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wgdi_get_pixel(dc, 5, 1), 1u32);
 }
 @test
-fn gradient_axes_triangles_and_clip() can(Alloc, Panic, LockLevel <= 1) {
+fn gradient_axes_triangles_and_clip() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let dc = start(6, 6);
     defer wgdi_shutdown();
     let verts = [TriVertex { ..default }, TriVertex { x: 4, y: 4, red: 0xff00, ..default }, TriVertex { y: 4, green: 0xff00, ..default }];
@@ -660,7 +660,7 @@ fn gradient_axes_triangles_and_clip() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wgdi_get_pixel(dc, 0, 2), 0u32);
 }
 @test
-fn pen_position_clip_and_saved_dc() can(Alloc, Panic, LockLevel <= 1) {
+fn pen_position_clip_and_saved_dc() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let dc = start(6, 6);
     defer wgdi_shutdown();
     let _ = wgdi_select_object(dc, stock(19));
@@ -688,7 +688,7 @@ fn pen_position_clip_and_saved_dc() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wgdi_get_pixel(dc, 2, 3), 0xff00u32);
 }
 @test
-fn outlined_and_filled_shapes() can(Alloc, Panic, LockLevel <= 1) {
+fn outlined_and_filled_shapes() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let dc = start(10, 10);
     defer wgdi_shutdown();
     let red = wgdi_create_solid_brush(255);
@@ -814,7 +814,7 @@ fn bitmap_headers_and_owned_palette() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wgdi_bitmap_info(bytes(header[..])).format.green, 0x7e0u32);
 }
 @test
-fn region_data_roundtrip_and_large_bands() can(Alloc, Panic, LockLevel <= 1) {
+fn region_data_roundtrip_and_large_bands() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let _ = start(1, 1);
     defer wgdi_shutdown();
     var boxes = Vec::[Rect].new();
@@ -850,7 +850,7 @@ fn paint_damage_and_dispatch() can(Alloc, Panic, LockLevel <= 1) {
     assert(wgdi_end_paint(1, ps.hdc));
 }
 @test
-fn text_units_advances_and_clipping() can(Alloc, Panic, LockLevel <= 1) {
+fn text_units_advances_and_clipping() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let dc = start(12, 6);
     defer wgdi_shutdown();
     let units = [0xd83du16, 0xde00u16, 65u16];
@@ -880,7 +880,7 @@ fn text_units_advances_and_clipping() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wgdi_get_pixel(dc, 8, 1), 255u32);
 }
 @test
-fn ansi_names_and_control_codes() can(Alloc, Panic, LockLevel <= 1) {
+fn ansi_names_and_control_codes() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let _ = start(1, 1);
     defer wgdi_shutdown();
     let h = wgdi_create_font_info(-17, 700, true, true, false, 204, bytes("Tahoma"));

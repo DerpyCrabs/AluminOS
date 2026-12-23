@@ -136,7 +136,7 @@ pub fn wsec_insert_aces(acl: WsecOutput, revision: u32, index: u32, extra: WsecB
     return status(insert_aces(dst, revision, index, copy.as_slice()));
 }
 @export("C")
-pub fn wsec_merge_acl(prior: WsecBytes, changes: *WsecChange, count: usize, out: WsecOutput) -> WsecResult can(Alloc) {
+pub fn wsec_merge_acl(prior: WsecBytes, changes: *WsecChange, count: usize, out: WsecOutput) -> WsecResult can(RawPtr, Alloc) {
     if count != 0 && (changes as usize) % align_of::[WsecChange]() != 0 { return fail(87); }
     if !fits(changes as usize, count, size_of::[WsecChange]()) { return fail(87); }
     let acl = try prior.part() else |e| return fail(1336);
@@ -209,7 +209,7 @@ pub fn wsec_reset() can(Alloc, LockLevel <= 1) {
             let p = trust(RawPtr) { address as *mut State };
             let State { luid: _, tokens, objects } = trust(RawPtr) { move *p };
             address = 0;
-            free_typed::[State](p);
+            trust(RawPtr) { free_typed::[State](p); }
             (move tokens).dispose();
             (move objects).dispose();
         });
@@ -271,7 +271,7 @@ fn sid_list(ptr: *WsecBytes, count: usize) -> Result[Vec[Sid], u32] can(Alloc) {
     return Ok(move ids);
 }
 @export("C")
-pub fn wsec_restrict(pid: u32, h: u64, flags: u32, disable: *WsecBytes, disabled: usize, delete_count: u32, delete_ptr: u64, limits: *WsecBytes, count: usize) -> WsecResult can(Alloc, LockLevel <= 1) {
+pub fn wsec_restrict(pid: u32, h: u64, flags: u32, disable: *WsecBytes, disabled: usize, delete_count: u32, delete_ptr: u64, limits: *WsecBytes, count: usize) -> WsecResult can(RawPtr, Alloc, LockLevel <= 1) {
     if delete_count != 0 && delete_ptr == 0 { return fail(87); }
     let a = try sid_list(disable, disabled) else |e| return fail(e);
     defer (move a).dispose();

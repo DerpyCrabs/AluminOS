@@ -40,7 +40,7 @@ impl Waiter {
     }
     pub fn dispose(own self) {
         if self.fast { release(self.addr); }
-        let Waiter { tid: _, pid: _, ticket: _, addr: _, mask: _, fast: _, granted: _, notified: _, cancelled: _ } = move self;
+        let Waiter { .. } = move self;
     }
     fn matches(self, addr: u64, fast: bool, bits: u32) -> bool {
         return !self.granted && !self.cancelled && self.addr == addr && self.fast == fast && (self.mask & bits) != 0;

@@ -101,11 +101,8 @@ fn word_edge(text: Slice[u8], cursor: usize, forward: bool) -> usize can(Alloc, 
 }
 
 fn ime_cursor(s: Slice[u8], i: i32) -> i32 { return if i < 0i32 { -1i32 } else { boundary(s, i as usize) as i32 }; }
+@derive(std.core.dispose.Dispose)
 linear struct State { text: StrBuf, cursor: usize, anchor: usize }
-impl State {
-    pub fn dispose(own self) can(Alloc) { let State { text, cursor: _, anchor: _ } = move self;
-        (move text).dispose(); }
-}
 
 fn scalar_count(bytes: Slice[u8]) -> usize {
     var count = 0usize;
@@ -133,7 +130,7 @@ impl TextEditor {
     pub fn new() -> TextEditor { return TextEditor { max_chars: None, text: StrBuf.new(), cursor: 0usize, anchor: 0usize, secure: false, multiline: false,
             trailing: false, column: None, preedit: StrBuf.new(), pre_start: -1i32, pre_end: -1i32, past: LinearVec::[State].new(), future: LinearVec::[State].new() }; }
     pub fn dispose(own self) can(Alloc) {
-        let TextEditor { max_chars: _, text, cursor: _, anchor: _, secure, multiline: _, trailing: _, column: _, preedit, pre_start: _, pre_end: _, past, future } = move self;
+        let TextEditor { text, secure, preedit, past, future, .. } = move self;
         var contents = move text;
         var composing = move preedit;
         if secure { clear_private(inout contents); clear_private(inout composing); }

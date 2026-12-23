@@ -92,27 +92,8 @@ impl Desktop {
 
     pub fn dispose(own self) can(Alloc) {
         let Desktop {
-            launch: _,
-            local, images, sequence: _,
-            objects,
-            windows,
-            queues,
-            processes,
-            raw,
-            keys: _,
-            cursor: _,
-            messages,
-            formats,
-            clipboard,
-            opened: _,
-            menus,
-            next_menu: _,
-            next_icon: _,
-            hotkeys,
-            native: _,
-            active: _,
-            dpi: _,
-            next_timer: _
+            local, images, objects, windows, queues, processes, raw, messages, formats, clipboard, menus,
+            hotkeys, ..
         } = move self;
         (move objects).dispose();
         (move local).dispose(); (move images).dispose();

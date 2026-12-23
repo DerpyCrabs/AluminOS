@@ -87,7 +87,7 @@ fn compositing() can(Alloc, Ffi, Panic) {
 @extern("C") fn fclose(file: *mut u8) -> i32;
 
 @test
-fn embedded_surface() can(Alloc, Ffi, Block, Panic) {
+fn embedded_surface() can(RawPtr, Alloc, Ffi, Block, Panic) {
     let file = fopen(c_literal("../../../../resources/fonts/DejaVuSans.ttf"), c_literal("rb"));
     assert(!ptr_is_null(file));
     defer { let _ = fclose(file); }

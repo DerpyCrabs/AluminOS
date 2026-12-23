@@ -60,7 +60,7 @@ pub fn wdw_reset() can(Alloc, LockLevel <= 1) {
             let p = trust(RawPtr) { address as *mut Registry };
             let r = trust(RawPtr) { move *p };
             address = 0;
-            free_typed::[Registry](p);
+            trust(RawPtr) { free_typed::[Registry](p); }
             (move r).dispose();
             return ();
         });
@@ -111,7 +111,7 @@ pub fn wdw_create_layout(pid: u32, id: u64, fmt: u64, units: Wide, width: f32, h
         });
 }
 @export("C")
-pub fn wdw_get_settings(pid: u32, id: u64, dest: *mut Settings) -> i32 can(Alloc, LockLevel <= 1) {
+pub fn wdw_get_settings(pid: u32, id: u64, dest: *mut Settings) -> i32 can(RawPtr, Alloc, LockLevel <= 1) {
     var out = output::[Settings](dest, 1) ?? return INVALID;
     return locked::[i32](pid, false, INVALID, |inout p| {
             let i = p.find(id, FORMAT) ?? return INVALID;
@@ -145,7 +145,7 @@ pub fn wdw_set_range(pid: u32, id: u64, revision: u64, start: u32, length: u32, 
         });
 }
 @export("C")
-pub fn wdw_get_range(pid: u32, id: u64, pos: u32, key: u32, base: bool, dest: *mut u16, cap: usize) -> Property can(Alloc, LockLevel <= 1) {
+pub fn wdw_get_range(pid: u32, id: u64, pos: u32, key: u32, base: bool, dest: *mut u16, cap: usize) -> Property can(RawPtr, Alloc, LockLevel <= 1) {
     let bad = Property { status: INVALID, ..default };
     var out = output::[u16](dest, cap) ?? return bad;
     return locked::[Property](pid, false, bad, |inout p| {
@@ -160,7 +160,7 @@ pub fn wdw_get_range(pid: u32, id: u64, pos: u32, key: u32, base: bool, dest: *m
         });
 }
 @export("C")
-pub fn wdw_references(pid: u32, id: u64, revision: u64, effects: bool, dest: *mut u64, cap: usize) -> Count can(Alloc, LockLevel <= 1) {
+pub fn wdw_references(pid: u32, id: u64, revision: u64, effects: bool, dest: *mut u64, cap: usize) -> Count can(RawPtr, Alloc, LockLevel <= 1) {
     var out = output::[u64](dest, cap) ?? return error(INVALID);
     return locked::[Count](pid, false, error(INVALID), |inout p| {
             let i = p.find(id, FORMAT) ?? return error(INVALID);
@@ -173,7 +173,7 @@ pub fn wdw_references(pid: u32, id: u64, revision: u64, effects: bool, dest: *mu
         });
 }
 @export("C")
-pub fn wdw_text_metrics(pid: u32, id: u64, dest: *mut Metrics) -> i32 can(Alloc, LockLevel <= 1) {
+pub fn wdw_text_metrics(pid: u32, id: u64, dest: *mut Metrics) -> i32 can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[i32](pid, false, INVALID, |inout p| {
             let out = output::[Metrics](dest, 1) ?? return INVALID;
             let i = p.find(id, FORMAT) ?? return INVALID;
@@ -183,7 +183,7 @@ pub fn wdw_text_metrics(pid: u32, id: u64, dest: *mut Metrics) -> i32 can(Alloc,
         });
 }
 @export("C")
-pub fn wdw_min_width(pid: u32, id: u64, dest: *mut f32) -> i32 can(Alloc, LockLevel <= 1) {
+pub fn wdw_min_width(pid: u32, id: u64, dest: *mut f32) -> i32 can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[i32](pid, false, INVALID, |inout p| {
             let out = output::[f32](dest, 1) ?? return INVALID;
             let i = p.find(id, FORMAT) ?? return INVALID;
@@ -193,7 +193,7 @@ pub fn wdw_min_width(pid: u32, id: u64, dest: *mut f32) -> i32 can(Alloc, LockLe
         });
 }
 @export("C")
-pub fn wdw_line_metrics(pid: u32, id: u64, dest: *mut LineMetrics, cap: usize) -> Count can(Alloc, LockLevel <= 1) {
+pub fn wdw_line_metrics(pid: u32, id: u64, dest: *mut LineMetrics, cap: usize) -> Count can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[Count](pid, false, error(INVALID), |inout p| {
             let i = p.find(id, FORMAT) ?? return error(INVALID);
             let hr = p.objects.at[i].measure(p.fonts);
@@ -205,7 +205,7 @@ pub fn wdw_line_metrics(pid: u32, id: u64, dest: *mut LineMetrics, cap: usize) -
         });
 }
 @export("C")
-pub fn wdw_clusters(pid: u32, id: u64, dest: *mut Cluster, cap: usize) -> Count can(Alloc, LockLevel <= 1) {
+pub fn wdw_clusters(pid: u32, id: u64, dest: *mut Cluster, cap: usize) -> Count can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[Count](pid, false, error(INVALID), |inout p| {
             let i = p.find(id, FORMAT) ?? return error(INVALID);
             let hr = p.objects.at[i].measure(p.fonts);
@@ -217,7 +217,7 @@ pub fn wdw_clusters(pid: u32, id: u64, dest: *mut Cluster, cap: usize) -> Count 
         });
 }
 @export("C")
-pub fn wdw_hit_range(pid: u32, id: u64, pos: u32, length: u32, ox: f32, oy: f32, dest: *mut Hit, cap: usize) -> Count can(Alloc, LockLevel <= 1) {
+pub fn wdw_hit_range(pid: u32, id: u64, pos: u32, length: u32, ox: f32, oy: f32, dest: *mut Hit, cap: usize) -> Count can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[Count](pid, false, error(INVALID), |inout p| {
             let i = p.find(id, FORMAT) ?? return error(INVALID);
             let hr = p.objects.at[i].measure(p.fonts);
@@ -284,7 +284,7 @@ pub fn wdw_resize(pid: u32, id: u64, dib: u64, w: u32, h: u32) -> i32 can(Alloc,
         });
 }
 @export("C")
-pub fn wdw_get_bitmap(pid: u32, id: u64, dest: *mut Bitmap) -> i32 can(Alloc, LockLevel <= 1) {
+pub fn wdw_get_bitmap(pid: u32, id: u64, dest: *mut Bitmap) -> i32 can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[i32](pid, false, INVALID, |inout p| {
             let i = p.find(id, BITMAP) ?? return INVALID;
             let out = output::[Bitmap](dest, 1) ?? return INVALID;
@@ -303,7 +303,7 @@ pub fn wdw_set_ppd(pid: u32, id: u64, ppd: f32) -> i32 can(Alloc, LockLevel <= 1
         });
 }
 @export("C")
-pub fn wdw_set_transform(pid: u32, id: u64, matrix: *Matrix) -> i32 can(Alloc, LockLevel <= 1) {
+pub fn wdw_set_transform(pid: u32, id: u64, matrix: *Matrix) -> i32 can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[i32](pid, false, INVALID, |inout p| {
             let i = p.find(id, BITMAP) ?? return INVALID;
             var xf = Matrix { ..default };
@@ -315,7 +315,7 @@ pub fn wdw_set_transform(pid: u32, id: u64, matrix: *Matrix) -> i32 can(Alloc, L
         });
 }
 @export("C")
-pub fn wdw_sync_pixels(pid: u32, id: u64, src: *u32, n: usize) -> i32 can(Alloc, LockLevel <= 1) {
+pub fn wdw_sync_pixels(pid: u32, id: u64, src: *u32, n: usize) -> i32 can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[i32](pid, false, INVALID, |inout p| {
             let i = p.find(id, BITMAP) ?? return INVALID;
             let pixels = input::[u32](src, n) ?? return INVALID;
@@ -325,7 +325,7 @@ pub fn wdw_sync_pixels(pid: u32, id: u64, src: *u32, n: usize) -> i32 can(Alloc,
         });
 }
 @export("C")
-pub fn wdw_pixels(pid: u32, id: u64, dest: *mut u32, cap: usize) -> Count can(Alloc, LockLevel <= 1) {
+pub fn wdw_pixels(pid: u32, id: u64, dest: *mut u32, cap: usize) -> Count can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[Count](pid, false, error(INVALID), |inout p| {
             let i = p.find(id, BITMAP) ?? return error(INVALID);
             let out = output::[u32](dest, cap) ?? return error(INVALID);
@@ -342,7 +342,7 @@ pub fn wdw_raster_size(pid: u32, id: u64, em: f32) -> f32 can(Alloc, LockLevel <
         });
 }
 @export("C")
-pub fn wdw_draw_glyphs(pid: u32, id: u64, revision: u64, run: Origin, samples: *Sample, n: usize, mask: *u8, bytes: usize) -> Paint can(Alloc, LockLevel <= 1) {
+pub fn wdw_draw_glyphs(pid: u32, id: u64, revision: u64, run: Origin, samples: *Sample, n: usize, mask: *u8, bytes: usize) -> Paint can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[Paint](pid, false, empty(INVALID), |inout p| {
             let i = p.find(id, BITMAP) ?? return empty(INVALID);
             if revision != 0 && revision != p.objects.at[i].life.revision { return empty(FAIL); }
@@ -354,7 +354,7 @@ pub fn wdw_draw_glyphs(pid: u32, id: u64, revision: u64, run: Origin, samples: *
         });
 }
 @export("C")
-pub fn wdw_create_params(pid: u32, id: u64, custom: *Params) -> i32 can(Alloc, LockLevel <= 1) {
+pub fn wdw_create_params(pid: u32, id: u64, custom: *Params) -> i32 can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[i32](pid, true, FAIL, |inout p| {
             var params = Params { ..default };
             if custom as usize != 0 { let src = input::[Params](custom, 1) ?? return INVALID; params = src[0]; }
@@ -365,7 +365,7 @@ pub fn wdw_create_params(pid: u32, id: u64, custom: *Params) -> i32 can(Alloc, L
         });
 }
 @export("C")
-pub fn wdw_params(pid: u32, id: u64, dest: *mut Params) -> i32 can(Alloc, LockLevel <= 1) {
+pub fn wdw_params(pid: u32, id: u64, dest: *mut Params) -> i32 can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[i32](pid, false, INVALID, |inout p| {
             let i = p.find(id, PARAMS) ?? return INVALID;
             let out = output::[Params](dest, 1) ?? return INVALID;
@@ -396,7 +396,7 @@ pub fn wdw_add_feature(pid: u32, id: u64, feature: Feature) -> i32 can(Alloc, Lo
         });
 }
 @export("C")
-pub fn wdw_feature(pid: u32, id: u64, index: usize, dest: *mut Feature) -> Count can(Alloc, LockLevel <= 1) {
+pub fn wdw_feature(pid: u32, id: u64, index: usize, dest: *mut Feature) -> Count can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[Count](pid, false, error(INVALID), |inout p| {
             let i = p.find(id, TYPOGRAPHY) ?? return error(INVALID);
             let n = p.objects.at[i].features.len();
@@ -418,13 +418,13 @@ pub struct DrawBuffers {
     pub map: *mut u16, pub units: usize, pub strings: *mut u16, pub string_count: usize,
 }
 @export("C")
-pub fn wdw_overhang(dest: *mut f32) -> i32 {
+pub fn wdw_overhang(dest: *mut f32) -> i32 can(RawPtr) {
     let out = output::[f32](dest, 4) ?? return INVALID;
     for i in 0usize..4usize { out[i] = 0.0; }
     return OK;
 }
 @export("C")
-pub fn wdw_add_file(pid: u32, data: *u8, bytes: usize, guest: u64, key: u64, path: Wide, resource: Wide, map: *Mapping, n: usize, glyphs: *Shape, glyph_count: usize) -> Count can(Alloc, LockLevel <= 1) {
+pub fn wdw_add_file(pid: u32, data: *u8, bytes: usize, guest: u64, key: u64, path: Wide, resource: Wide, map: *Mapping, n: usize, glyphs: *Shape, glyph_count: usize) -> Count can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[Count](pid, true, error(FAIL), |inout p| {
             let a = path.read() ?? return error(INVALID);
             let b = resource.read() ?? return error(INVALID);
@@ -442,7 +442,7 @@ pub fn wdw_add_alias(pid: u32, file: usize, name: Wide) -> Count can(Alloc, Lock
         });
 }
 @export("C")
-pub fn wdw_create_collection(pid: u32, id: u64, faces: *usize, n: usize) -> i32 can(Alloc, LockLevel <= 1) {
+pub fn wdw_create_collection(pid: u32, id: u64, faces: *usize, n: usize) -> i32 can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[i32](pid, true, FAIL, |inout p| {
             let ids = input::[usize](faces, n) ?? return INVALID;
             return p.fonts.subset(id, ids);
@@ -481,7 +481,7 @@ pub fn wdw_find_path(pid: u32, path: Wide, fallback: usize, resource: bool, last
         });
 }
 @export("C")
-pub fn wdw_font_info(pid: u32, face: usize, dest: *mut FontInfo) -> Count can(Alloc, LockLevel <= 1) {
+pub fn wdw_font_info(pid: u32, face: usize, dest: *mut FontInfo) -> Count can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[Count](pid, false, error(INVALID), |inout p| {
             if face >= p.fonts.faces.len() { return error(INVALID); }
             let out = output::[FontInfo](dest, 1) ?? return error(INVALID);
@@ -498,7 +498,7 @@ pub fn wdw_guest_face(pid: u32, face: usize, candidate: u64) -> u64 can(Alloc, L
         });
 }
 @export("C")
-pub fn wdw_font_name(pid: u32, face: usize, info: u32, dest: *mut u16, cap: usize) -> Count can(Alloc, LockLevel <= 1) {
+pub fn wdw_font_name(pid: u32, face: usize, info: u32, dest: *mut u16, cap: usize) -> Count can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[Count](pid, false, error(INVALID), |inout p| {
             let out = output::[u16](dest, cap) ?? return error(INVALID);
             return p.fonts.label(face, info, out);
@@ -519,7 +519,7 @@ pub fn wdw_fragment(pid: u32, face: usize, offset: u64, length: u64) -> Fragment
         });
 }
 @export("C")
-pub fn wdw_glyph_indices(pid: u32, face: usize, codes: *u32, dest: *mut u16, n: usize) -> i32 can(Alloc, LockLevel <= 1) {
+pub fn wdw_glyph_indices(pid: u32, face: usize, codes: *u32, dest: *mut u16, n: usize) -> i32 can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[i32](pid, false, FAIL, |inout p| {
             let src = input::[u32](codes, n) ?? return INVALID;
             let out = output::[u16](dest, n) ?? return INVALID;
@@ -530,7 +530,7 @@ pub fn wdw_glyph_indices(pid: u32, face: usize, codes: *u32, dest: *mut u16, n: 
         });
 }
 @export("C")
-pub fn wdw_glyph_advances(pid: u32, face: usize, em: f32, ids: *u16, dest: *mut f32, n: usize) -> i32 can(Alloc, LockLevel <= 1) {
+pub fn wdw_glyph_advances(pid: u32, face: usize, em: f32, ids: *u16, dest: *mut f32, n: usize) -> i32 can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[i32](pid, false, INVALID, |inout p| {
             let src = input::[u16](ids, n) ?? return INVALID;
             let out = output::[f32](dest, n) ?? return INVALID;
@@ -545,7 +545,7 @@ pub fn wdw_glyph_advances(pid: u32, face: usize, em: f32, ids: *u16, dest: *mut 
         });
 }
 @export("C")
-pub fn wdw_design_metrics(pid: u32, face: usize, ids: *u16, dest: *mut Design, n: usize) -> i32 can(Alloc, LockLevel <= 1) {
+pub fn wdw_design_metrics(pid: u32, face: usize, ids: *u16, dest: *mut Design, n: usize) -> i32 can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[i32](pid, false, INVALID, |inout p| {
             let src = input::[u16](ids, n) ?? return INVALID;
             let out = output::[Design](dest, n) ?? return INVALID;
@@ -585,7 +585,7 @@ pub fn wdw_create_strings(pid: u32, id: u64, text: Wide) -> i32 can(Alloc, LockL
         });
 }
 @export("C")
-pub fn wdw_localized(pid: u32, id: u64, locale: bool, dest: *mut u16, cap: usize) -> Count can(Alloc, LockLevel <= 1) {
+pub fn wdw_localized(pid: u32, id: u64, locale: bool, dest: *mut u16, cap: usize) -> Count can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[Count](pid, false, error(INVALID), |inout p| {
             let i = p.find(id, STRINGS) ?? return error(INVALID);
             let out = output::[u16](dest, cap) ?? return error(INVALID);
@@ -596,7 +596,7 @@ pub fn wdw_localized(pid: u32, id: u64, locale: bool, dest: *mut u16, cap: usize
 }
 
 @export("C")
-pub fn wdw_create_analysis(pid: u32, id: u64, run: Origin, ppd: f32, xf: Matrix, mode: u32, aa: u32, samples: *Sample, n: usize, mask: *u8, bytes: usize) -> i32 can(Alloc, LockLevel <= 1) {
+pub fn wdw_create_analysis(pid: u32, id: u64, run: Origin, ppd: f32, xf: Matrix, mode: u32, aa: u32, samples: *Sample, n: usize, mask: *u8, bytes: usize) -> i32 can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[i32](pid, true, FAIL, |inout p| {
             let src = input::[Sample](samples, n) ?? return INVALID;
             let coverage = input::[u8](mask, bytes) ?? return INVALID;
@@ -615,7 +615,7 @@ pub fn wdw_alpha_bounds(pid: u32, id: u64, kind: u32) -> Paint can(Alloc, LockLe
         });
 }
 @export("C")
-pub fn wdw_alpha_texture(pid: u32, id: u64, kind: u32, rect: Rect, dest: *mut u8, cap: usize) -> i32 can(Alloc, LockLevel <= 1) {
+pub fn wdw_alpha_texture(pid: u32, id: u64, kind: u32, rect: Rect, dest: *mut u8, cap: usize) -> i32 can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[i32](pid, false, INVALID, |inout p| {
             let i = p.find(id, ANALYSIS) ?? return INVALID;
             let present = dest as usize != 0;
@@ -647,7 +647,7 @@ pub fn wdw_match_set(pid: u32, id: u64, source: u64, family: Wide, weight: u32, 
         });
 }
 @export("C")
-pub fn wdw_filter_set(pid: u32, id: u64, source: u64, props: *Filter, n: usize) -> i32 can(Alloc, LockLevel <= 1) {
+pub fn wdw_filter_set(pid: u32, id: u64, source: u64, props: *Filter, n: usize) -> i32 can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[i32](pid, false, INVALID, |inout p| {
             if n > 64 || p.fonts.collection(source) == None { return INVALID; }
             let filters = input::[Filter](props, n) ?? return INVALID;
@@ -676,7 +676,7 @@ pub fn wdw_font_from_face(pid: u32, collection: u64, face: usize) -> i32 can(All
         });
 }
 @export("C")
-pub fn wdw_alias_indices(pid: u32, file: usize, dest: *mut usize, cap: usize) -> Count can(Alloc, LockLevel <= 1) {
+pub fn wdw_alias_indices(pid: u32, file: usize, dest: *mut usize, cap: usize) -> Count can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[Count](pid, false, error(INVALID), |inout p| {
             if file >= p.fonts.files.len() { return error(INVALID); }
             let out = output::[usize](dest, cap) ?? return error(INVALID);
@@ -694,7 +694,7 @@ pub fn wdw_alias_indices(pid: u32, file: usize, dest: *mut usize, cap: usize) ->
 // Retain the requested identity, commit the setter with the returned revision,
 // then release the listed identities. A failed commit undoes only the retain.
 @export("C")
-pub fn wdw_plan_references(pid: u32, id: u64, key: u32, start: u32, length: u32, value: u64, dest: *mut u64, cap: usize) -> RefPlan can(Alloc, LockLevel <= 1) {
+pub fn wdw_plan_references(pid: u32, id: u64, key: u32, start: u32, length: u32, value: u64, dest: *mut u64, cap: usize) -> RefPlan can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[RefPlan](pid, false, RefPlan { status: INVALID, ..default }, |inout p| {
             let i = p.find(id, FORMAT) ?? return RefPlan { status: INVALID, ..default };
             let out = output::[u64](dest, cap) ?? return RefPlan { status: INVALID, ..default };
@@ -739,7 +739,7 @@ pub fn wdw_reference_from_path(pid: u32, path: Wide, index: u32, simulations: u3
 }
 
 @export("C")
-pub fn wdw_read_font(data: *u8, n: usize, dest: *mut FontInfo) -> i32 can(Alloc) {
+pub fn wdw_read_font(data: *u8, n: usize, dest: *mut FontInfo) -> i32 can(RawPtr, Alloc) {
     let bytes = input::[u8](data, n) ?? return INVALID;
     let out = output::[FontInfo](dest, 1) ?? return INVALID;
     var tables = Vec::[Table].new();
@@ -761,7 +761,7 @@ pub fn wdw_stream_size(pid: u32, bytes: usize) -> Count can(Alloc, LockLevel <= 
         });
 }
 @export("C")
-pub fn wdw_match_stream(pid: u32, data: *u8, bytes: usize) -> Count can(Alloc, LockLevel <= 1) {
+pub fn wdw_match_stream(pid: u32, data: *u8, bytes: usize) -> Count can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[Count](pid, false, error(FILE_FORMAT), |inout p| {
             let src = input::[u8](data, bytes) ?? return error(FILE_FORMAT);
             return p.fonts.stream(src);

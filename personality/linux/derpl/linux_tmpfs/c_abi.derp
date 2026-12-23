@@ -28,7 +28,7 @@ pub fn ltmpfs_shutdown() can(Alloc, LockLevel <= 1) {
     if prev != 0 {
         let ptr = trust(RawPtr) { prev as *mut Namespace };
         let fs = trust(RawPtr) { move *ptr };
-        free_typed::[Namespace](ptr);
+        trust(RawPtr) { free_typed::[Namespace](ptr); }
         (move fs).dispose();
     }
 }

@@ -20,6 +20,7 @@ fn defaults() -> WhttpOptions {
         receive: DEFAULT_TIMEOUT_MS, timeout_ms: DEFAULT_TIMEOUT_MS, redirect_policy: 1, security_flags: 0,
     };
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct PreparedRequest {
     pub host: StrBuf, pub authority: StrBuf, pub service: u16, pub secure: bool,
     pub method: StrBuf, pub path: StrBuf, pub headers: Headers, pub body: StrBuf, pub options: WhttpOptions,
@@ -30,15 +31,6 @@ impl PreparedRequest {
             host: StrBuf.new(), authority: StrBuf.new(), service: 0, secure: false, method: StrBuf.new(),
             path: StrBuf.new(), headers: Headers.new(), body: StrBuf.new(), options: defaults(),
         };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let PreparedRequest { host, authority, service: _, secure: _, method, path, headers, body, options: _ } = move self;
-        (move host).dispose();
-        (move authority).dispose();
-        (move method).dispose();
-        (move path).dispose();
-        (move headers).dispose();
-        (move body).dispose();
     }
     fn prepare(self, agent: Slice[u8]) -> Result[PreparedRequest, u32] can(Alloc) {
         let authority = try normalize_authority(self.host.as_slice(), self.service, self.secure);
@@ -154,11 +146,12 @@ impl StoredResponse {
         return StoredResponse { status: 0, headers: Headers.new(), body: StrBuf.new(), read_offset: 0, received: false };
     }
     fn dispose(own self) can(Alloc) {
-        let StoredResponse { status: _, headers, body, read_offset: _, received: _ } = move self;
+        let StoredResponse { headers, body, .. } = move self;
         (move headers).dispose();
         (move body).dispose();
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct HandleEntry {
     id: u64, parent: u64, kind: u32, agent: StrBuf, original: PreparedRequest,
     active: PreparedRequest, redirected: bool, sent: bool, response: StoredResponse,
@@ -170,13 +163,6 @@ impl HandleEntry {
                 id: id, parent: parent, kind: kind, agent: move ua, original: PreparedRequest.empty(),
                 active: PreparedRequest.empty(), redirected: false, sent: false, response: StoredResponse.empty(),
             });
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let HandleEntry { id: _, parent: _, kind: _, agent, original, active, redirected: _, sent: _, response } = move self;
-        (move agent).dispose();
-        (move original).dispose();
-        (move active).dispose();
-        (move response).dispose();
     }
     fn activate(inout self, own next: PreparedRequest, redirected: bool) can(Alloc) {
         let prior = replace(inout self.active, move next);
@@ -206,13 +192,10 @@ impl HandleEntry {
         return query_response_header(self.response.status, self.response.headers, self.response.body.len(), level, custom, index);
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct HandleTable { next: u64, entries: LinearVec[HandleEntry] }
 impl HandleTable {
     pub fn new() -> HandleTable { return HandleTable { next: FIRST, entries: LinearVec::[HandleEntry].new() }; }
-    pub fn dispose(own self) can(Alloc) {
-        let HandleTable { next: _, entries } = move self;
-        (move entries).dispose();
-    }
     pub fn clear(inout self) can(Alloc) {
         self.entries.clear();
         self.next = FIRST;

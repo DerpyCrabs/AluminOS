@@ -37,20 +37,13 @@ pub struct Meta {
 }
 
 pub struct Configuration { pub serial: u32, pub flags: u32, pub decoration: u32, pub x: i32, pub y: i32 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Object {
     pub m: Meta, pub frames: Vec[u32], pub title: Vec[u8], pub app: Vec[u8], pub rects: Vec[Rect], pub serials: Vec[Configuration],
 }
 
 impl Object {
     pub fn new(m: Meta) -> Object { return Object { m: m, frames: Vec::[u32].new(), title: Vec::[u8].new(), app: Vec::[u8].new(), rects: Vec::[Rect].new(), serials: Vec::[Configuration].new() }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Object { m: _, frames, title, app, rects, serials } = move self;
-        (move frames).dispose();
-        (move title).dispose();
-        (move app).dispose();
-        (move rects).dispose();
-        (move serials).dispose();
-    }
 }
 
 pub linear struct BufferLease { image: Image }
@@ -66,7 +59,7 @@ pub linear struct Commit {
 
 impl Commit {
     pub fn dispose(own self) can(Alloc) {
-        let Commit { number: _, surface: _, id: _, view: _, lease, rects, frames, title, app, drawn: _, wait: _, action: _, arg: _, group: _ } = move self;
+        let Commit { lease, rects, frames, title, app, .. } = move self;
         let _ = (move lease).retire();
         (move rects).dispose();
         (move frames).dispose();
@@ -76,6 +69,7 @@ impl Commit {
 }
 
 pub struct Right { pub fd: u64, pub extent: u64, pub owner: u64 = 0, pub plane: u32 = 0, pub offset: u32 = 0, pub stride: u32 = 0 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Client {
     handle: u64, ids: U64Map, pub objects: LinearVec[Object], pub input: Vec[u8], pub output: Queue, pub rights: Vec[Right],
     pub commits: LinearVec[Commit], pub screen: Screen, pub dead: bool, pub pointer: u32, pub keyboard: u32, pub enter: u32,
@@ -87,15 +81,6 @@ impl Client {
         return Client { handle: h, ids: U64Map.new(), screen: screen, objects: LinearVec::[Object].new(), input: Vec::[u8].new(), output: Queue.new(), rights: Vec::[Right].new(), commits: LinearVec::[Commit].new(), dead: false, pointer: 0, keyboard: 0, enter: 0, key_press: 0, press: 0, last_input: 0, sequence: 0, next: 0, server_id: 0xff000000 };
     }
     pub fn id(self) -> u64 { return self.handle; }
-    pub fn dispose(own self) can(Alloc) {
-        let Client { handle: _, ids, objects, input, output, rights, commits, screen: _, dead: _, pointer: _, keyboard: _, enter: _, key_press: _, press: _, last_input: _, sequence: _, next: _, server_id: _ } = move self;
-        (move ids).dispose();
-        (move objects).dispose();
-        (move input).dispose();
-        (move output).dispose();
-        (move rights).dispose();
-        (move commits).dispose();
-    }
     pub fn serial(inout self) -> u32 { if self.sequence == u32.MAX { self.sequence = 0; } self.sequence += 1; return self.sequence; }
     pub fn fail(inout self, id: u32, code: u32, s: Slice[u8]) -> bool can(Alloc) {
         if !self.dead { self.dead = true; self.output.begin(1, 0); self.output.uint(id); self.output.uint(code); self.output.string(s); self.output.end(); }

@@ -34,7 +34,7 @@ pub fn release(id: usize) can(Alloc) {
     let Listing { refs: _, bytes: _, items } = trust(RawPtr) { move *p };
     for i in 0usize..items.len() { items.at[i].name.release(); }
     (move items).dispose();
-    free_typed::[Listing](p);
+    trust(RawPtr) { free_typed::[Listing](p); }
 }
 pub fn length(id: usize) -> usize {
     if id == 0 { return 0; }
@@ -64,7 +64,7 @@ pub fn append(id: usize, e: Entry) -> bool can(Alloc) {
     }
     return true;
 }
-pub fn build(data: *Entry, n: usize) -> usize can(Alloc) {
+pub fn build(data: *Entry, n: usize) -> usize can(RawPtr, Alloc) {
     if !fits::[Entry](data as usize, n) { return 0; }
     let id = make(n);
     if id == 0 { return 0; }

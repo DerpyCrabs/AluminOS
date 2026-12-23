@@ -12,14 +12,11 @@ pub struct Shape { pub left: i32 = 0, pub top: i32 = 0, pub width: u32 = 0, pub 
 pub struct Fragment { pub status: i32 = 0, pub address: u64 = 0, pub length: u64 = 0 }
 @repr(C)
 pub struct Design { pub left: i32, pub advance: i32, pub right: i32, pub top: i32, pub height: i32, pub bottom: i32, pub origin: i32 }
+@derive(std.core.dispose.Dispose)
 pub linear struct File {
     pub info: FontInfo, pub path: Vec[u16], pub resource: Vec[u16], cmap: Vec[Mapping], glyphs: Vec[Shape], tables: Vec[Table], bytes: Vec[u8],
 }
 impl File {
-    pub fn dispose(own self) can(Alloc) {
-        let File { info: _, path, resource, cmap, glyphs, tables, bytes } = move self;
-        (move path).dispose(); (move resource).dispose(); (move cmap).dispose(); (move glyphs).dispose(); (move tables).dispose(); (move bytes).dispose();
-    }
     pub fn index(self, cp: u32) -> u16 {
         if cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { return 0; }
         var lo = 0usize;
@@ -60,14 +57,11 @@ impl File {
         return Fragment { ..default };
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Face { pub file: usize, pub name: Vec[u16], pub guest: u64 }
-impl Face {
-    pub fn dispose(own self) can(Alloc) { let Face { file: _, name, guest: _ } = move self; (move name).dispose(); }
-}
+@derive(std.core.dispose.Dispose)
 linear struct Collection { handle: u64, members: Vec[usize] }
-impl Collection {
-    pub fn dispose(own self) can(Alloc) { let Collection { handle: _, members } = move self; (move members).dispose(); }
-}
+@derive(std.core.dispose.Dispose)
 pub linear struct Catalog {
     pub files: LinearVec[File], pub faces: LinearVec[Face], collections: LinearVec[Collection], sources: Vec[Source], pub revision: u64,
 }
@@ -87,10 +81,6 @@ fn rank(m: FontInfo, weight: u32, style: u32, named: bool) -> u64 {
 pub struct Selection { pub status: i32 = 0, pub face: usize = 0, pub count: usize = 0, pub index: u32 = 0xffffffff }
 impl Catalog {
     pub fn new() -> Catalog { return Catalog { files: LinearVec::[File].new(), faces: LinearVec::[Face].new(), collections: LinearVec::[Collection].new(), sources: Vec::[Source].new(), revision: 1 }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Catalog { files, faces, collections, sources, revision: _ } = move self;
-        (move files).dispose(); (move faces).dispose(); (move collections).dispose(); (move sources).dispose();
-    }
     pub fn add_file(inout self, data: Slice[u8], guest: u64, key: u64, path: Slice[u16], resource: Slice[u16], map: Slice[Mapping], glyphs: Slice[Shape]) -> Count can(Alloc) {
         var tables = Vec::[Table].new();
         defer (move tables).dispose();

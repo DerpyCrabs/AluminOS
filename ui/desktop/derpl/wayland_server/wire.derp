@@ -47,17 +47,13 @@ pub fn decode(k: Kind, version: u32, frame: Slice[u8]) -> Option[Request] {
 }
 
 pub struct Packet { pub size: usize, pub fd: u64, pub give: bool }
+@derive(std.core.dispose.Dispose)
 pub linear struct Queue {
     pub bytes: Vec[u8], pub packets: Vec[Packet], pub head: usize, pub offset: usize, start: usize, pub failed: bool,
 }
 
 impl Queue {
     pub fn new() -> Queue { return Queue { bytes: Vec::[u8].new(), packets: Vec::[Packet].new(), head: 0, offset: 0, start: 0, failed: false }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Queue { bytes, packets, head: _, offset: _, start: _, failed: _ } = move self;
-        (move bytes).dispose();
-        (move packets).dispose();
-    }
     pub fn uint(inout self, v: u32) can(Alloc) {
         let b = [v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8];
         try self.bytes.extend_from_slice(b[..]) else |e| { self.failed = true; return; }

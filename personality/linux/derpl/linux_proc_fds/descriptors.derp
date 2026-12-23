@@ -15,7 +15,7 @@ struct Ledger { entries: [Entry; SIZE], slots: [Slot; SIZE], refs: [usize; FILES
 
 impl Ledger {
     pub fn dispose(own self) {
-        let Ledger { entries: _, slots, refs: _ } = move self;
+        let Ledger { slots, .. } = move self;
         for slot in move slots {
             if let Slot.Live(lease) = move slot {
                 let FdLease { file: _ } = move lease;

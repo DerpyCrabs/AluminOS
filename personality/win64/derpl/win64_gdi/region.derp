@@ -41,13 +41,10 @@ impl Rect {
 struct Event { y: i32, id: usize, enter: bool }
 struct Edge { x: i32, a: i64, b: i64 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Region { pub boxes: Vec[Rect] }
 impl Region {
     pub fn new() -> Region { return Region { boxes: Vec::[Rect].new() }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Region { boxes } = move self;
-        (move boxes).dispose();
-    }
     pub fn assign(inout self, own next: Region) can(Alloc) {
         let prev = replace(inout self, move next);
         (move prev).dispose();

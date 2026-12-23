@@ -99,7 +99,7 @@ fn part(s: Slice[u8], inout pos: usize) -> Slice[u8] {
 struct Frame { source: LevmBytes, pos: usize }
 // Base is the resolved cwd or directory descriptor. Links use absolute names in
 // the guest namespace. Keep suffixes pending so '..' follows link expansion.
-pub fn resolve(base: LevmBytes, raw: LevmBytes, links: *LevmLink, count: usize, follow: bool, inout out: LevmBuffer) -> Result[(), i64] can(Alloc) {
+pub fn resolve(base: LevmBytes, raw: LevmBytes, links: *LevmLink, count: usize, follow: bool, inout out: LevmBuffer) -> Result[(), i64] can(RawPtr, Alloc) {
     let s = try raw.text();
     ensure(fits(links as usize, count, size_of::[LevmLink]()) && ((links as usize) & 7) == 0, EINVAL);
     var path = StrBuf.new();

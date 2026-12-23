@@ -173,10 +173,10 @@ ensures(match s { Slot.Free => true, _ => false }) {
     match move s {
         Slot.Free => {},
         Slot.Tail(_) => {},
-        Slot.Prepared(c) => { let ChainLease { head: _, tail: _, limit: _ } = move c; },
+        Slot.Prepared(c) => { let ChainLease { .. } = move c; },
         Slot.Inflight(t) => {
             let Ticket { lease, seq: _ } = move t;
-            let ChainLease { head: _, tail: _, limit: _ } = move lease;
+            let ChainLease { .. } = move lease;
         },
     }
     s = Slot.Free;

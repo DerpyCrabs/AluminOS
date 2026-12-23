@@ -336,6 +336,7 @@ fn line_flags(text: Utf8, flags: MutSlice[u8]) can(Ffi) {
     }
 }
 // Compute UAX #14 once. Offsets point just past the last byte of a line.
+@derive(std.core.dispose.Dispose)
 pub linear struct LineBreaks { flags: Vec[u8], pos: usize }
 impl LineBreaks {
     pub fn new(text: Utf8) -> Result[LineBreaks, UnicodeError] can(Alloc, Ffi) {
@@ -354,11 +355,8 @@ impl LineBreaks {
         }
         return None;
     }
-    pub fn dispose(own self) can(Alloc) {
-        let LineBreaks { flags, pos: _ } = move self;
-        (move flags).dispose();
-    }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct WordBreaks { flags: Vec[u8], pos: usize }
 impl WordBreaks {
     pub fn new(text: Utf8) -> Result[WordBreaks, UnicodeError] can(Alloc, Ffi) {
@@ -382,10 +380,6 @@ impl WordBreaks {
         return None;
     }
 
-    pub fn dispose(own self) can(Alloc) {
-        let WordBreaks { flags, pos: _ } = move self;
-        (move flags).dispose();
-    }
 }
 
 /// Visit UAX #29 word boundary byte ranges `[start, end)` in source order.
@@ -437,6 +431,7 @@ fn lower_ahead(text: Utf8, offset: usize) -> bool can(Ffi) {
 
 /// Compute Unicode 17.0 default sentence boundaries (UAX #29, SB1–SB998).
 /// Offsets are exclusive UTF-8 byte positions, including any trailing whitespace.
+@derive(std.core.dispose.Dispose)
 pub linear struct SentenceBreaks { ends: Vec[usize], idx: usize }
 
 impl SentenceBreaks {
@@ -488,10 +483,6 @@ impl SentenceBreaks {
         return Some(off);
     }
 
-    pub fn dispose(own self) can(Alloc) {
-        let SentenceBreaks { ends, idx: _ } = move self;
-        (move ends).dispose();
-    }
 }
 
 /// Visit UAX #29 sentence boundary byte ranges `[start, end)` in source order.
@@ -972,20 +963,12 @@ pub fn paragraph_direction(text: Utf8) -> Direction can(Ffi) {
 /// - `levels`: resolved UAX #9 embedding level per logical codepoint (even = LTR, odd = RTL).
 /// - `logical_map`: for each visual codepoint index, the corresponding logical codepoint index.
 /// - `base_direction`: resolved paragraph base direction.
+@derive(std.core.dispose.Dispose)
 pub linear struct BidiVisual {
     pub visual: StrBuf,
     pub levels: Vec[u8],
     pub logical_map: Vec[usize],
     pub base_direction: Direction,
-}
-
-impl BidiVisual {
-    pub fn dispose(own self) can(Alloc) {
-        let BidiVisual { visual, levels, logical_map, base_direction: _ } = move self;
-        (move visual).dispose();
-        (move levels).dispose();
-        (move logical_map).dispose();
-    }
 }
 
 fn scalars(text: Utf8) -> Result[Vec[u32], UnicodeError] can(Alloc, Ffi) {
@@ -1005,6 +988,7 @@ fn scalars(text: Utf8) -> Result[Vec[u32], UnicodeError] can(Alloc, Ffi) {
 
 // Resolve before shaping, reorder after wrapping. Positions count Unicode
 // scalars, including controls. Each successive line starts at the last end.
+@derive(std.core.dispose.Dispose)
 pub linear struct BidiParagraph {
     types: Vec[u32], levels: Vec[i8], order: Vec[i32], base: u32, start: usize,
 }
@@ -1014,12 +998,6 @@ impl BidiParagraph {
         let logical = try scalars(text);
         defer (move logical).dispose();
         return resolve_paragraph(logical, base_dir);
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let BidiParagraph { types, levels, order, base: _, start: _ } = move self;
-        (move types).dispose();
-        (move levels).dispose();
-        (move order).dispose();
     }
     pub fn levels(self) -> Slice[i8] { return self.levels.as_slice(); }
     pub fn level(self, index: usize) -> u8 {

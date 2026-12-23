@@ -99,7 +99,7 @@ fn alternating_repair_slots() can(Panic) {
     assert_eq(sg_rows_clip(screen, screen).kind, 1u32);
 }
 @test
-fn disjoint_sweep_and_queue_overflow() can(Alloc, Panic) {
+fn disjoint_sweep_and_queue_overflow() can(RawPtr, Alloc, Panic) {
     let a = sg_damage_add(clean(), area(0, 0, 100, 100));
     let b = sg_damage_add(clean(), area(50, 50, 100, 100));
     let r = sg_damage_include(a, b);
@@ -136,7 +136,7 @@ fn rounded_bands_match_pixel_centers() can(Panic) {
     assert_eq(sg_band(16, u32.MAX, 0, 0).height, u32.MAX);
 }
 @test
-fn isolated_cpu_and_overlapping_damage() can(Alloc, Panic, LockLevel <= 1) {
+fn isolated_cpu_and_overlapping_damage() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let s = sg_create().id;
     let _ = sg_insert(s, NONE, solid(3, 1, 0xffff0000));
     let root = sg_insert(s, NONE, solid(3, 1, 0xff0000ff)).id;
@@ -228,7 +228,7 @@ fn gpu_crop_culling_and_lifetime() can(Alloc, Panic, LockLevel <= 1) {
     assert(sg_retired(key));
 }
 @test
-fn direct_scanout_and_gpu_rejection_before_clear() can(Alloc, Panic, LockLevel <= 1) {
+fn direct_scanout_and_gpu_rejection_before_clear() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let s = sg_create().id;
     let pool = sg_pool_create(1).id;
     let im = sg_gpu_publish(pool, 4, 1, 1, true).id;
@@ -252,7 +252,7 @@ fn direct_scanout_and_gpu_rejection_before_clear() can(Alloc, Panic, LockLevel <
     assert_eq(sg_pool_destroy(pool), OK);
 }
 @test
-fn prepared_batch_and_hidden_metadata() can(Alloc, Panic, LockLevel <= 1) {
+fn prepared_batch_and_hidden_metadata() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let pool = sg_pool_create(1).id;
     let id = sg_surface_create(pool, Geometry { width: 1, height: 1, stride: 4, format: 1 }, true).id;
     assert_eq(sg_finish(pool, id, true), OK);
@@ -277,7 +277,7 @@ fn prepared_batch_and_hidden_metadata() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(sg_pool_destroy(pool), OK);
 }
 @test
-fn copy_rows_and_thaw_reuse_storage() can(Alloc, Panic, LockLevel <= 1) {
+fn copy_rows_and_thaw_reuse_storage() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let g = Geometry { width: 1, height: 2, stride: 8, format: 1 };
     let bytes = [3u8, 2u8, 1u8, 4u8, 255u8, 255u8, 255u8, 0u8, 7u8, 6u8, 5u8, 8u8, 0u8, 0u8, 0u8, 0u8];
     let ptr = trust(RawPtr) { raw_ptr(bytes[0]) };
@@ -298,7 +298,7 @@ fn copy_rows_and_thaw_reuse_storage() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(sg_pool_destroy(pool), OK);
 }
 @test
-fn tile_damage_merges_only_adjacent_runs() can(Alloc, Panic, LockLevel <= 1) {
+fn tile_damage_merges_only_adjacent_runs() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let pool = sg_pool_create(2).id;
     let g = Geometry { width: 65, height: 33, stride: 264, format: 0 };
     let a = sg_surface_create(pool, g, false).id;
@@ -345,7 +345,7 @@ fn motion_keeps_borrowed_image_and_lease() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(sg_pool_destroy(pool), OK);
 }
 @test
-fn frame_proofs_follow_coverage_and_mutation() can(Alloc, Panic, LockLevel <= 1) {
+fn frame_proofs_follow_coverage_and_mutation() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let pool = sg_pool_create(1).id;
     let s = sg_create().id;
     let g = Geometry { width: 4, height: 2, stride: 19, format: 1 };
@@ -423,7 +423,7 @@ fn invalid_geometry_and_memory_backed_pool() can(Alloc, Panic, LockLevel <= 1) {
     }
 }
 @test
-fn gpu_batches_preserve_domain_slots_and_last_reader() can(Alloc, Panic, LockLevel <= 1) {
+fn gpu_batches_preserve_domain_slots_and_last_reader() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let a = sg_pool_create(0).id;
     let b = sg_pool_create(0).id;
     let s = sg_create().id;

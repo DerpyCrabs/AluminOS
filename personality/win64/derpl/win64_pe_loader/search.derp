@@ -3,14 +3,8 @@ import std.core.text.{ slice_find_byte, slice_trim, ascii_to_lower };
 import bytes.{ eq, append, byte, z, OOM, MISSING, INVALID };
 import catalog.{ leaf };
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Folder { pub pid: u64, pub cookie: u64, pub temporary: bool, pub path: Vec[u8] }
-
-impl Folder {
-    pub fn dispose(own self) can(Alloc) {
-        let Folder { pid: _, cookie: _, temporary: _, path } = move self;
-        (move path).dispose();
-    }
-}
 
 fn slash(b: u8) -> bool { return b == 47 || b == 92; }
 

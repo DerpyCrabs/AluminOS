@@ -68,13 +68,10 @@ fn blend(pixel: u32, color: u32, mask: Slice[u8], at: usize, lcd: u32) -> u32 {
     }
     return if ink == 0 { pixel } else { result };
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Target { pub info: Bitmap, pub pixels: Vec[u32] }
 impl Target {
     pub fn new() -> Target { return Target { info: Bitmap { xf: Matrix { ..default }, ..default }, pixels: Vec::[u32].new() }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Target { info: _, pixels } = move self;
-        (move pixels).dispose();
-    }
     pub fn resize(inout self, dib: u64, width: u32, height: u32) -> i32 can(Alloc) {
         let w = if width == 0 { 1u32 } else { width };
         let h = if height == 0 { 1u32 } else { height };

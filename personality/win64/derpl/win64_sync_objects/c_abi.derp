@@ -102,8 +102,10 @@ ensures(result == 0u32 || result == FULL) {
 @max_stack(4096)
 fn alias(inout t: Table, pid: u32, id: usize, access: u32, inout out: u64) -> u32 {
     if id >= OBJECTS { return INVALID; }
+    var refs = 0usize;
     if let Slot.Live(o) = t.objects[id] {
         if o.refs >= HANDLES { return FULL; }
+        refs = o.refs + 1usize;
     } else { return INVALID; }
     let status = bind(inout t, pid, id, access, inout out);
     if status != 0u32 { return status; }
@@ -112,7 +114,7 @@ fn alias(inout t: Table, pid: u32, id: usize, access: u32, inout out: u64) -> u3
         Slot.Empty => { s = Slot.Empty; },
         Slot.Live(o) => {
             var obj = move o;
-            obj.refs += 1usize;
+            obj.refs = refs;
             s = Slot.Live(move obj);
         },
     }
@@ -231,7 +233,7 @@ requires(i < HANDLES) {
             Alias.Empty => { h = Alias.Empty; },
             Alias.Live(e) => {
                 id = e.id;
-                let HandleLease { value: _, pid: _, access: _, id: _ } = move e;
+                let HandleLease { .. } = move e;
                 h = Alias.Empty;
             },
         }
@@ -242,7 +244,7 @@ requires(i < HANDLES) {
         Slot.Empty => { slot = Slot.Empty; },
         Slot.Live(o) => {
             if o.refs <= 1usize {
-                let ObjectLease { name: _, refs: _, state: _ } = move o;
+                let ObjectLease { .. } = move o;
                 slot = Slot.Empty;
             } else {
                 var obj = move o;
@@ -536,8 +538,9 @@ pub fn ws_complete_thread(tid: u64, code: u32, inout wakes: Wakes) -> u32 can(Lo
             return TABLE.with::[u32](|inout t| {
                 for i in 0usize..OBJECTS {
                     let s = read(t, i);
-                    if (s.kind == THREAD && s.tid == tid) || (s.kind == MUTEX && s.owner == tid) {
-                        write(inout t.objects[i], complete(s, tid, code));
+                    let id = if s.kind == THREAD { s.tid } else if s.kind == MUTEX { s.owner } else { 0u64 };
+                    if id != 0u64 && id == tid {
+                        write(inout t.objects[i], complete(s, id, code));
                     }
                 }
                 dispatch(inout q, inout t, inout wakes);

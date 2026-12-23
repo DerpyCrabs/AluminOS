@@ -34,14 +34,10 @@ pub struct TmpfsStat {
     pub atime: TmpfsTime, pub mtime: TmpfsTime, pub ctime: TmpfsTime,
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct DirEntry { pub name: StrBuf, pub ino: u64 }
-impl DirEntry {
-    pub fn dispose(own self) can(Alloc) {
-        let DirEntry { name, ino: _ } = move self;
-        (move name).dispose();
-    }
-}
 
+@derive(std.core.dispose.Dispose)
 pub linear struct InodeRecord {
     pub meta: TmpfsStat,
     pub parent: u64,
@@ -58,11 +54,6 @@ impl InodeRecord {
             uid: uid, gid: gid, size: size, blksize: 4096, blocks: if dir { 8u64 } else { 0u64 },
             atime: now, mtime: now, ctime: now };
         return InodeRecord { meta: meta, parent: parent, open_count: 0, content_gen: 1, target: move target, children: Table::[DirEntry].new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let InodeRecord { meta: _, parent: _, open_count: _, content_gen: _, target, children } = move self;
-        (move target).dispose();
-        (move children).dispose();
     }
     pub fn kind(self) -> u32 { return self.meta.mode & 0xf000; }
     pub fn dtype(self) -> u8 { return (self.kind() >> 12) as u8; }
@@ -92,7 +83,7 @@ impl InodeRecord {
 pub linear struct OpenHandle { id: u64, ino: u64 }
 impl OpenHandle {
     pub fn dispose(own self) {
-        let OpenHandle { id: _, ino: _ } = move self;
+        let OpenHandle { .. } = move self;
     }
 }
 
@@ -111,7 +102,7 @@ impl Namespace {
         return Ok(Namespace { nodes: move nodes, handles: Table::[OpenHandle].new(), next_ino: TMPFS_ROOT_INO + 1, next_id: 1, total_bytes: 0 });
     }
     pub fn dispose(own self) can(Alloc) {
-        let Namespace { nodes, handles, next_ino: _, next_id: _, total_bytes: _ } = move self;
+        let Namespace { nodes, handles, .. } = move self;
         (move handles).dispose();
         (move nodes).dispose();
     }

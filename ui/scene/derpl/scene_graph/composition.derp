@@ -194,16 +194,13 @@ fn cull(inout draws: Vec[Draw]) -> bool can(Alloc) {
     return true;
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct FrameTransaction { draws: Vec[Draw], images: Vec[Info], view: Rect }
+@derive(std.core.dispose.Dispose)
 pub linear struct Packet { pub handle: u64, pub draws: Vec[Draw], images: Vec[Info], pub view: Rect }
 impl FrameTransaction {
     pub fn new(view: Rect) -> FrameTransaction {
         return FrameTransaction { draws: Vec::[Draw].new(), images: Vec::[Info].new(), view: view };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let FrameTransaction { draws, images, view: _ } = move self;
-        (move draws).dispose();
-        (move images).dispose();
     }
     pub fn build(inout self, scene: SceneOwner, assets: Assets, optimize: bool) -> bool can(Alloc) {
         for i in 0usize..scene.entries.len() {
@@ -226,11 +223,6 @@ impl FrameTransaction {
     }
 }
 impl Packet {
-    pub fn dispose(own self) can(Alloc) {
-        let Packet { handle: _, draws, images, view: _ } = move self;
-        (move draws).dispose();
-        (move images).dispose();
-    }
     pub fn destroy(own self, inout assets: Assets) can(Alloc) {
         for i in 0usize..self.draws.len() { assets.retire(self.draws.at[i].image.publication); }
         (move self).dispose();

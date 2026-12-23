@@ -138,12 +138,12 @@ struct Bank { slots: [Slot; 64], used: u32, serial: u64 }
 
 impl Bank {
     pub fn dispose(own self) requires(self.used == 0u32) {
-        let Bank { slots, used: _, serial: _ } = move self;
+        let Bank { slots, .. } = move self;
         for slot in move slots {
             match move slot {
                 Slot.Empty => {},
-                Slot.Blocks(r) => { let BlockRun { ticket: _, group: _, first: _, len: _ } = move r; },
-                Slot.Inode(i) => { let InodeLease { ticket: _, group: _, index: _ } = move i; },
+                Slot.Blocks(r) => { let BlockRun { .. } = move r; },
+                Slot.Inode(i) => { let InodeLease { .. } = move i; },
             }
         }
     }
@@ -202,14 +202,14 @@ pub fn release(ticket: u64, inode: bool) -> bool can(LockLevel <= 2) {
                     if inode || ticket != r.ticket || !update(r.group, r.first, r.len, false, false) {
                         slot = Slot.Blocks(move r); return false;
                     }
-                    let BlockRun { ticket: _, group: _, first: _, len: _ } = move r;
+                    let BlockRun { .. } = move r;
                     slot = Slot.Empty;
                 },
                 Slot.Inode(i) => {
                     if !inode || ticket != i.ticket || !update(i.group, i.index, 1u32, true, false) {
                         slot = Slot.Inode(move i); return false;
                     }
-                    let InodeLease { ticket: _, group: _, index: _ } = move i;
+                    let InodeLease { .. } = move i;
                     slot = Slot.Empty;
                 },
             }

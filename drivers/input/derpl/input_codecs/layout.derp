@@ -233,7 +233,7 @@ ensures(result || l.count == 0) {
     };
     l = empty(id);
     let valid = parse(inout p, data, inout l);
-    let Parser { g: _, stack: _, depth: _, local: _, level: _, pad: _, finger: _, axes: _, complete: _ } = move p;
+    let Parser { .. } = move p;
     if !valid { l = empty(id); }
     return valid;
 }

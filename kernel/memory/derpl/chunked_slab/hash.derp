@@ -127,7 +127,7 @@ impl[T] ChunkedHashTable[T] {
                 }
             }
         }
-        free_typed::[Bucket[T]](self.buckets, self.cap);
+        trust(RawPtr) { free_typed::[Bucket[T]](self.buckets, self.cap); }
         self.buckets = next;
         self.cap = cap;
         self.occupied = self.len;
@@ -155,7 +155,7 @@ impl[T] ChunkedHashTable[T] {
     }
 
     pub fn clear_and_free(inout self) {
-        free_typed::[Bucket[T]](self.buckets, self.cap);
+        trust(RawPtr) { free_typed::[Bucket[T]](self.buckets, self.cap); }
         self.buckets = null_mut::[Bucket[T]]();
         self.cap = 0usize;
         self.len = 0usize;
@@ -163,7 +163,7 @@ impl[T] ChunkedHashTable[T] {
     }
 
     pub fn dispose(own self) {
-        let ChunkedHashTable { buckets, initial: _, cap, len: _, occupied: _ } = move self;
-        free_typed::[Bucket[T]](buckets, cap);
+        let ChunkedHashTable { buckets, cap, .. } = move self;
+        trust(RawPtr) { free_typed::[Bucket[T]](buckets, cap); }
     }
 }

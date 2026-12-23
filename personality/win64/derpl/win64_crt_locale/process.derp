@@ -6,13 +6,8 @@ import buffer.{ Reply, Writer, ok, fail, length, store };
 import streams.{ Streams };
 import strings.{ member };
 
+@derive(std.core.dispose.Dispose)
 linear struct Variable { key: Vec[u8], value: Vec[u8] }
-impl Variable {
-    pub fn dispose(own self) can(Alloc) {
-        let Variable { key, value } = move self;
-        (move key).dispose(); (move value).dispose();
-    }
-}
 @repr(C)
 struct Cells { error: i32 = 0, mode: i32 = 0, exception: u64 = 0, context: u64 = 0 }
 struct Hook { table: u64, callback: u64 }
@@ -28,8 +23,8 @@ impl Process {
             token: 0, source: 0 };
     }
     pub fn dispose(own self) can(Alloc) {
-        let Process { pid: _, streams, errno, seed: _, hooks, vars, last: _, status: _, exiting: _, token: _, source: _ } = move self;
-        free_typed::[Cells](errno);
+        let Process { streams, errno, hooks, vars, .. } = move self;
+        trust(RawPtr) { free_typed::[Cells](errno); }
         (move streams).dispose(); (move hooks).dispose(); (move vars).dispose();
     }
     pub fn error(inout self, code: u32) { trust(RawPtr) { (*self.errno).error = code as i32; } }
@@ -176,7 +171,7 @@ pub fn retire(pid: u32, ctx: usize, save: fn(usize, *u8, usize, *u8, usize) -> i
                 for i in 0usize..(*ptr).len() {
                     if (*ptr).at[i].pid != pid { continue; }
                     if let Some(p) = (*ptr).swap_remove(i) {
-                        let Process { pid: _, streams, errno, seed: _, hooks, vars, last: _, status: _, exiting: _, token: _, source: _ } = move p;
+                        let Process { streams, errno, hooks, vars, .. } = move p;
                         (move detached).dispose(); detached = move streams;
                         free_typed::[Cells](errno); (move hooks).dispose(); (move vars).dispose();
                     }

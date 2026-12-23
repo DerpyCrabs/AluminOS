@@ -46,17 +46,10 @@ fn put(dst: MutSlice[u8], i: usize, v: u64, n: usize) {
     for j in 0usize..n { dst[i + j] = (v >> ((j * 8) as u32)) as u8; }
 }
 
+@derive(std.core.dispose.Dispose)
 linear struct Symbol { name: Vec[u8], ordinal: u32, rva: u64, forward: Vec[u8] }
 
-impl Symbol {
-
-    pub fn dispose(own self) can(Alloc) {
-        let Symbol { name, ordinal: _, rva: _, forward } = move self;
-        (move name).dispose();
-        (move forward).dispose();
-    }
-}
-
+@derive(std.core.dispose.Dispose)
 linear struct Module {
     name: Vec[u8], offset: u64, size: u64, headers: u64, tls: u64, storage: u64, entry: u64, pages: Vec[u8], deps: Vec[usize],
     calls: Vec[u64], symbols: LinearVec[Symbol],
@@ -64,18 +57,10 @@ linear struct Module {
 
 impl Module {
 
-    pub fn dispose(own self) can(Alloc) {
-        let Module { name, offset: _, size: _, headers: _, tls: _, storage: _, entry: _, pages, deps, calls, symbols } = move self;
-        (move name).dispose();
-        (move pages).dispose();
-        (move deps).dispose();
-        (move calls).dispose();
-        (move symbols).dispose();
-    }
-
     fn executable(self, rva: u64) -> bool { return rva < self.size && self.pages.as_slice()[(rva / 4096) as usize] == 5; }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Image {
     pub pid: u32, base: u64, end: u64, tls: u64, ansi: u64, wide: u64, length: u64,
     files: LinearVec[Module], gates: Vec[u32], order: Vec[usize],
@@ -88,13 +73,6 @@ impl Image {
             pid: pid, base: base, end: 0, tls: 0, ansi: 0, wide: 0, length: 0, files: LinearVec::[Module].new(),
             gates: Vec::[u32].new(), order: Vec::[usize].new()
         };
-    }
-
-    pub fn dispose(own self) can(Alloc) {
-        let Image { pid: _, base: _, end: _, tls: _, ansi: _, wide: _, length: _, files, gates, order } = move self;
-        (move files).dispose();
-        (move gates).dispose();
-        (move order).dispose();
     }
 
     fn index(self, dll: Slice[u8]) -> usize {

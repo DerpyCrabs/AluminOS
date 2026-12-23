@@ -3,12 +3,9 @@ import std.core.text.{ is_valid_utf8, slice_eq_ascii_ci };
 import wire.{ Address, INVALID, NOMEM };
 import queue.{ Ledger, Queue };
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Query { pub id: u64, raw: Vec[u8] }
 impl Query {
-    pub fn dispose(own self) can(Alloc) {
-        let Query { id: _, raw } = move self;
-        (move raw).dispose();
-    }
     pub fn hostname(self, dst: MutSlice[u8]) -> i64 {
         let b = self.raw.as_slice();
         var i = 12usize;

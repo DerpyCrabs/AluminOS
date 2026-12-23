@@ -75,17 +75,17 @@ static DESKTOP_EXTRAS: StaticIrqLinearOrderedMutex[DesktopExtrasTable, 1] = Stat
 
 @max_stack(4096)
 fn drop_accel(own a: AccelLease) {
-    let AccelLease { handle: _, count: _ } = move a;
+    let AccelLease { .. } = move a;
 }
 
 @max_stack(4096)
 fn drop_hotkey(own hk: HotkeyLease) {
-    let HotkeyLease { pid: _, hwnd: _, id: _, mods: _, vk: _ } = move hk;
+    let HotkeyLease { .. } = move hk;
 }
 
 @max_stack(4096)
 fn drop_cred(own c: CredLease) {
-    let CredLease { target_hash: _, kind: _, persist: _, blob_len: _ } = move c;
+    let CredLease { .. } = move c;
 }
 
 @max_stack(4096)

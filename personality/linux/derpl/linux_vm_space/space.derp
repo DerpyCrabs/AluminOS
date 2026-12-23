@@ -6,7 +6,7 @@ import fault.{ LvmFault, plan, READY, FILE };
 pub linear struct ReservationExtent { id: u64, base: u64, kind: u32 }
 impl ReservationExtent {
     pub fn dispose(own self) {
-        let ReservationExtent { id: _, base: _, kind: _ } = move self;
+        let ReservationExtent { .. } = move self;
     }
 }
 
@@ -81,7 +81,7 @@ impl Space {
         return Ok(move s);
     }
     pub fn dispose(own self) can(Alloc) {
-        let Space { pid: _, cpus: _, bounds: _, current: _, next_break: _, pending: _, live, draft, effects, owned, prior_count: _, detached, cached, next_cache, cache_dirty: _ } = move self;
+        let Space { live, draft, effects, owned, detached, cached, next_cache, .. } = move self;
         (move detached).dispose(); (move cached).dispose(); (move next_cache).dispose();
         (move live).dispose(); (move draft).dispose(); (move effects).dispose(); (move owned).dispose();
     }

@@ -81,7 +81,7 @@ fn icon_hash(p: EcoPixels) -> u32 {
     }
     return hash;
 }
-fn application_icons(status: EcoStatus) can(Alloc, Ffi, Block, Panic) {
+fn application_icons(status: EcoStatus) can(RawPtr, Alloc, Ffi, Block, Panic) {
     eco_shell_set_viewport(1280, 720);
     windows(false, true, false);
     assert(eco_shell_render_decoration(51, 11));
@@ -141,7 +141,7 @@ fn application_icons(status: EcoStatus) can(Alloc, Ffi, Block, Panic) {
     assert(eco_shell_render_decoration(51, 11));
     assert_eq(sample(eco_shell_decor_pixels(), 17, 16), 0xf6dc80ffu32);
 }
-fn desktop(status: EcoStatus) can(Alloc, Ffi, Block, Panic) {
+fn desktop(status: EcoStatus) can(RawPtr, Alloc, Ffi, Block, Panic) {
     eco_shell_set_viewport(1280, 720);
     windows(false, true, false);
     assert(eco_shell_render_panel());
@@ -242,7 +242,7 @@ fn open(kind: u32) -> EcoPixels can(Alloc, Ffi, Block, Panic) {
     return p;
 }
 fn press(code: u32) -> EcoAction can(Alloc, Ffi) { return eco_shell_key(60, code, true, 0, 0); }
-fn menus() can(Alloc, Ffi, Block, Panic) {
+fn menus() can(RawPtr, Alloc, Ffi, Block, Panic) {
     let launcher = open(1);
     assert(launcher.width == 368 && launcher.height == 526);
     assert(click(60, 90, 90, 1) == act(3, 1));
@@ -305,7 +305,7 @@ fn menus() can(Alloc, Ffi, Block, Panic) {
 // Immutable Rune slots are shared by all surfaces. Exercise the complete
 // lifecycle in one owner session and keep the backing buffers alive.
 @test
-fn shell_abi() can(Alloc, Ffi, Block, Panic) {
+fn shell_abi() can(RawPtr, Alloc, Ffi, Block, Panic) {
     let regular = load(c_literal("../../../../resources/fonts/Inter-Regular.ttf"));
     let medium = load(c_literal("../../../../resources/fonts/Inter-Medium.ttf"));
     let semi = load(c_literal("../../../../resources/fonts/Inter-SemiBold.ttf"));

@@ -67,12 +67,9 @@ impl WrgOut {
     }
 }
 
+@derive(std.core.dispose.Dispose)
 linear struct Pool { stores: LinearVec[Store], last: u64, serial: u64 }
 impl Pool {
-    pub fn dispose(own self) can(Alloc) {
-        let Pool { stores, last: _, serial: _ } = move self;
-        (move stores).dispose();
-    }
     fn find(self, id: u64) -> usize {
         for i in 0usize..self.stores.len() { if self.stores.at[i].id == id { return i; } }
         return NIL;

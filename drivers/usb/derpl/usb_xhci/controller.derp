@@ -44,7 +44,7 @@ ensures(!result || (match slot { Slot.Empty => true, Slot.Live(_) => false })) {
         Slot.Empty => { slot = Slot.Empty; return false; },
         Slot.Live(l) => {
             if l.id != id { slot = Slot.Live(move l); return false; }
-            let TrbLease { id: _, width: _ } = move l;
+            let TrbLease { .. } = move l;
             slot = Slot.Empty;
             return true;
         },

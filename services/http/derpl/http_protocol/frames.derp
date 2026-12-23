@@ -42,6 +42,7 @@ pub fn encode(op: u8, fin: bool, data: Slice[u8], mask: u32) -> Result[StrBuf, u
     return Ok(move out);
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Decoder {
     limit: usize, header: [u8; 10], used: usize, remaining: usize, fragment: u8,
     message: StrBuf, control: StrBuf, event: StrBuf, code: usize, terminal: u32,
@@ -60,14 +61,6 @@ impl Decoder {
             expected = accept_key(key);
         }
         return Ok(Decoder { limit: limit, header: [0u8; 10], used: 0, remaining: 0, fragment: 0, message: StrBuf.new(), control: StrBuf.new(), event: StrBuf.new(), code: 0, terminal: 0, handshake: handshake, nonce: nonce, expected: expected, requested: move list, head: StrBuf.new() });
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Decoder { limit: _, header: _, used: _, remaining: _, fragment: _, message, control, event, code: _, terminal: _, handshake: _, nonce: _, expected: _, requested, head } = move self;
-        (move message).dispose();
-        (move control).dispose();
-        (move event).dispose();
-        (move requested).dispose();
-        (move head).dispose();
     }
     pub fn build(self, path: Slice[u8], authority: Slice[u8], origin: Slice[u8], with_origin: bool, fields: Slice[Field], data: Slice[u8], inout out: StrBuf) -> Result[(), u32] can(Alloc) {
         ensure(self.handshake && self.head.is_empty() && self.terminal == 0, BAD_HANDSHAKE);

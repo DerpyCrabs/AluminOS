@@ -11,6 +11,7 @@ import std.core.storage.{ MemErr };
 import std.core.math.{ round_f64 };
 import std.codec.json_dom.{ json_quote_lossy };
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Snapshot {
     pub nodes: Vec[A11yNode], pub actions: Vec[A11yAction], pub states: Vec[A11yState],
     pub bytes: StrBuf, pub elements: Vec[ElementTrace], pub warnings: Vec[ByteRange],
@@ -30,15 +31,6 @@ fn node(id: u64, parent: Option[usize], role: A11yRole, r: Rect) -> A11yNode {
 }
 
 impl Snapshot {
-    pub fn dispose(own self) can(Alloc) {
-        let Snapshot { nodes, actions, states, bytes, elements, warnings, title: _, viewport: _, scale: _, revision: _, t: _, anim_t: _, reduced_motion: _, animating: _, time_scale: _ } = move self;
-        (move nodes).dispose();
-        (move actions).dispose();
-        (move states).dispose();
-        (move bytes).dispose();
-        (move elements).dispose();
-        (move warnings).dispose();
-    }
     pub fn with_snapshot[cap E](self, visit: inout scoped fn(SceneSnapshot) -> () can(E)) can(E) {
         visit(SceneSnapshot { revision: self.revision, viewport: self.viewport, scale: self.scale, title: self.title,
                 t: self.t, anim_t: self.anim_t, dark_system: true, reduced_motion: self.reduced_motion, time_scale: self.time_scale, animating: self.animating,

@@ -43,24 +43,14 @@ pub fn atom_name(atom: u16, inout dst: Vec[u8]) -> bool can(Alloc) {
     }
     return true;
 }
+@derive(std.core.dispose.Dispose)
 linear struct Entry { key: Vec[u8], value: u64 }
 
-impl Entry {
-    pub fn dispose(own self) can(Alloc) {
-        let Entry { key, value: _ } = move self;
-        (move key).dispose();
-    }
-}
-
+@derive(std.core.dispose.Dispose)
 pub linear struct Names { entries: LinearVec[Entry], fold: bool }
 
 impl Names {
     pub fn new(fold: bool) -> Names { return Names { entries: LinearVec::[Entry].new(), fold: fold }; }
-
-    pub fn dispose(own self) can(Alloc) {
-        let Names { entries, fold: _ } = move self;
-        (move entries).dispose();
-    }
 
     pub fn query(inout self, key: Slice[u8], op: u32, value: u64) -> u64 can(Alloc) {
         for i in 0usize..self.entries.len() {
@@ -100,6 +90,7 @@ impl Names {
 @repr(C)
 pub struct ClassInfo { pub atom: u16 = 0, pub style: u32 = 0, pub wnd_proc: u64 = 0, pub instance: u64 = 0 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Class { pub menu: u64, pid: u32, pub info: ClassInfo, pub name: Vec[u8] }
 
 impl Class {
@@ -107,10 +98,6 @@ impl Class {
 
     pub fn new(pid: u32, info: ClassInfo) -> Class { return Class { menu: 0, pid: pid, info: info, name: Vec::[u8].new() }; }
 
-    pub fn dispose(own self) can(Alloc) {
-        let Class { menu: _, pid: _, info: _, name } = move self;
-        (move name).dispose();
-    }
 }
 
 pub fn builtin(name: Slice[u8]) -> bool {

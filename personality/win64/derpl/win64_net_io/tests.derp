@@ -6,6 +6,7 @@ import bounds.{ Spans, MAX_IO, BOUND, LISTENING, CONNECTING, CONNECTED, CLOSED, 
 import overlapped.{ Request, Progress, WakeList, StatusWrite, ACCEPT, CONNECT, SEND, RECEIVE, ADDRESS_CHANGE,
     INVALID_ARG, PENDING, MISSING };
 import ports.{ Packet, FULL, EMPTY, INVALID };
+import port_model;
 import transport.{ CLOSE_TCP, POLL_TCP, RELEASE_TCP, CLOSE_UDP };
 import std.linux.thread.{ ThreadGroup };
 

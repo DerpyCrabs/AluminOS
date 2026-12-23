@@ -30,6 +30,7 @@ pub fn part_end(s: Slice[u8], start: usize) -> usize {
     return start + (slice_find_byte(s[start..], '\\') ?? (s.len() - start));
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Node {
     pub name: StrBuf, pub class_name: StrBuf, pub time: u64,
     pub parent: usize, pub first: usize, pub next: usize, pub count: usize,
@@ -38,12 +39,6 @@ pub linear struct Node {
 impl Node {
     fn empty() -> Node {
         return Node { name: StrBuf.new(), class_name: StrBuf.new(), time: TIME, parent: NIL, first: NIL, next: NIL, count: 0, values: LinearVec::[Value].new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Node { name, class_name, time: _, parent: _, first: _, next: _, count: _, values } = move self;
-        (move name).dispose();
-        (move class_name).dispose();
-        (move values).dispose();
     }
     fn lower(self, name: Slice[u8]) -> usize {
         var lo = 0usize;
@@ -80,7 +75,7 @@ impl Node {
 pub linear struct KeyHandle { pid: u32, hkey: u64, node: usize, access: u32, view: u32 }
 impl KeyHandle {
     pub fn dispose(own self) {
-        let KeyHandle { pid: _, hkey: _, node: _, access: _, view: _ } = move self;
+        let KeyHandle { .. } = move self;
     }
 }
 pub struct Binding { pub node: usize, pub access: u32, pub view: u32, pub slot: usize, pub hkey: u64 }
@@ -88,9 +83,10 @@ struct Watch { pid: u32, hkey: u64, node: usize, subtree: bool, filter: u32, eve
 pub linear struct Mutation { epoch: u64, node: usize, change: u32, removed: usize }
 impl Mutation {
     pub fn cancel(own self) {
-        let Mutation { epoch: _, node: _, change: _, removed: _ } = move self;
+        let Mutation { .. } = move self;
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Store {
     pub id: u64, pub split: bool, pub nodes: LinearVec[Node], free: usize,
     handles: LinearVec[KeyHandle], watches: Vec[Watch],
@@ -104,12 +100,6 @@ impl Store {
             try nodes.push_or_dispose(Node.empty()) else |e| return Err(8u32);
         }
         return Ok(Store { id: id, split: split, nodes: move nodes, free: NIL, handles: LinearVec::[KeyHandle].new(), watches: Vec::[Watch].new(), epoch: 0, saved: 0 });
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Store { id: _, split: _, nodes, free: _, handles, watches, epoch: _, saved: _ } = move self;
-        (move nodes).dispose();
-        (move handles).dispose();
-        (move watches).dispose();
     }
     pub fn idle(self) -> bool { return self.handles.is_empty() && self.watches.is_empty(); }
     pub fn resolve(self, pid: u32, h: u64, need: u32) -> Result[Binding, u32] {

@@ -84,14 +84,14 @@ fn drain(ptr: *mut u64, cap: usize, discard: bool) -> usize can(Alloc, LockLevel
             }
             let s = trust(RawPtr) { move *p };
             address = 0;
-            free_typed::[GdiState](p);
+            trust(RawPtr) { free_typed::[GdiState](p); }
             (move s).dispose();
             return n;
         });
 }
 // A short buffer returns the required pointer count and leaves state intact.
 @export("C")
-pub fn wgdi_reset_and_drain_dib_pointers(ptr: *mut u64, cap: usize) -> usize can(Alloc, LockLevel <= 1) { return drain(ptr, cap, false); }
+pub fn wgdi_reset_and_drain_dib_pointers(ptr: *mut u64, cap: usize) -> usize can(RawPtr, Alloc, LockLevel <= 1) { return drain(ptr, cap, false); }
 @export("C")
 pub fn wgdi_reset() can(Alloc, LockLevel <= 1) { let _ = drain(null_mut::[u64](), 0, true); }
 @export("C")
@@ -465,7 +465,7 @@ pub fn wgdi_create_rect_rgn(r: Rect) -> u64 can(Alloc, LockLevel <= 1) {
         });
 }
 @export("C")
-pub fn wgdi_ext_create_region(ptr: *Rect, count: usize) -> u64 can(Alloc, LockLevel <= 1) {
+pub fn wgdi_ext_create_region(ptr: *Rect, count: usize) -> u64 can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[u64](0, |inout g| {
             let boxes = input::[Rect](ptr, count) ?? return 0;
             let r = try sweep(boxes, boxes[..0], 2) else |e| return 0;
@@ -827,7 +827,7 @@ pub fn wgdi_ellipse(dc: u64, r: Rect) -> bool can(Alloc, LockLevel <= 1) {
         });
 }
 @export("C")
-pub fn wgdi_polygon(dc: u64, pts: *Point, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+pub fn wgdi_polygon(dc: u64, pts: *Point, n: usize) -> bool can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[bool](false, |inout g| {
             let i = g.dc(dc) ?? return false;
             let k = g.target(i) ?? return false;
@@ -841,7 +841,7 @@ pub fn wgdi_polygon(dc: u64, pts: *Point, n: usize) -> bool can(Alloc, LockLevel
         });
 }
 @export("C")
-pub fn wgdi_polyline(dc: u64, pts: *Point, n: usize) -> bool can(Alloc, LockLevel <= 1) {
+pub fn wgdi_polyline(dc: u64, pts: *Point, n: usize) -> bool can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[bool](false, |inout g| {
             let i = g.dc(dc) ?? return false;
             let k = g.target(i) ?? return false;
@@ -855,7 +855,7 @@ pub fn wgdi_polyline(dc: u64, pts: *Point, n: usize) -> bool can(Alloc, LockLeve
         });
 }
 @export("C")
-pub fn wgdi_gradient_fill(dc: u64, vertices: *TriVertex, n: usize, mesh: *u32, count: usize, mode: u32) -> bool can(Alloc, LockLevel <= 1) {
+pub fn wgdi_gradient_fill(dc: u64, vertices: *TriVertex, n: usize, mesh: *u32, count: usize, mode: u32) -> bool can(RawPtr, Alloc, LockLevel <= 1) {
     return locked::[bool](false, |inout g| {
             let i = g.dc(dc) ?? return false;
             let k = g.target(i) ?? return false;
@@ -873,7 +873,7 @@ pub struct TextRun { pub glyphs: *Glyph, pub count: usize, pub mask: Bytes, pub 
 @export("C")
 pub fn wgdi_text_anchor(align: u32, inout pos: Point, xy: Point, width: i32) -> Point { return text_anchor(align, inout pos, xy, width); }
 @export("C")
-pub fn wgdi_decode_ansi(buf: Bytes, dst: *mut u32, cap: usize) -> usize {
+pub fn wgdi_decode_ansi(buf: Bytes, dst: *mut u32, cap: usize) -> usize can(RawPtr) {
     let raw = buf.read() ?? return usize.MAX;
     let out = output::[u32](dst, cap) ?? return usize.MAX;
     for i in 0usize..raw.len() {
@@ -883,7 +883,7 @@ pub fn wgdi_decode_ansi(buf: Bytes, dst: *mut u32, cap: usize) -> usize {
     return raw.len();
 }
 @export("C")
-pub fn wgdi_decode_units(ptr: *u16, n: usize, indexed: bool, dst: *mut u32, cap: usize) -> usize {
+pub fn wgdi_decode_units(ptr: *u16, n: usize, indexed: bool, dst: *mut u32, cap: usize) -> usize can(RawPtr) {
     let units = input::[u16](ptr, n) ?? return usize.MAX;
     let out = output::[u32](dst, cap) ?? return usize.MAX;
     return decode(units, indexed, out);
@@ -898,7 +898,7 @@ pub fn wgdi_draw_text(dc: u64, m: Metrics, run: TextRun, xy: Point, area: Rect, 
         });
 }
 @export("C")
-pub fn wgdi_text_extent(m: Metrics, ptr: *Glyph, n: usize) -> Point {
+pub fn wgdi_text_extent(m: Metrics, ptr: *Glyph, n: usize) -> Point can(RawPtr) {
     let glyphs = input::[Glyph](ptr, n) ?? return point(0, 0);
     return extent_of(glyphs, m);
 }
@@ -932,7 +932,7 @@ pub fn wgdi_glyph_metrics(g: Glyph, buf: Buffer) -> bool {
     return true;
 }
 @export("C")
-pub fn wgdi_glyph_indices(ptr: *Glyph, n: usize, flags: u32, dst: *mut u16) -> u32 {
+pub fn wgdi_glyph_indices(ptr: *Glyph, n: usize, flags: u32, dst: *mut u16) -> u32 can(RawPtr) {
     if n > (u32.MAX as usize) { return INVALID; }
     let glyphs = input::[Glyph](ptr, n) ?? return INVALID;
     let out = output::[u16](dst, n) ?? return INVALID;
@@ -943,7 +943,7 @@ pub fn wgdi_glyph_indices(ptr: *Glyph, n: usize, flags: u32, dst: *mut u16) -> u
     return n as u32;
 }
 @export("C")
-pub fn wgdi_char_widths(ptr: *Glyph, n: usize, abc: bool, dst: *mut i32, cap: usize) -> bool {
+pub fn wgdi_char_widths(ptr: *Glyph, n: usize, abc: bool, dst: *mut i32, cap: usize) -> bool can(RawPtr) {
     let glyphs = input::[Glyph](ptr, n) ?? return false;
     let out = output::[i32](dst, cap) ?? return false;
     let size = if abc { 3usize } else { 1usize };
@@ -955,14 +955,14 @@ pub fn wgdi_char_widths(ptr: *Glyph, n: usize, abc: bool, dst: *mut i32, cap: us
     return true;
 }
 @export("C")
-pub fn wgdi_decode_row(bits: Bytes, dst: *mut u32, n: usize, f: DibFormat, palette: Palette) -> bool {
+pub fn wgdi_decode_row(bits: Bytes, dst: *mut u32, n: usize, f: DibFormat, palette: Palette) -> bool can(RawPtr) {
     let src = bits.read() ?? return false;
     let out = output::[u32](dst, n) ?? return false;
     let pal = palette.read() ?? return false;
     return convert_dib_row_to_bgra32(src, out, f, pal, false, false);
 }
 @export("C")
-pub fn wgdi_encode_row(ptr: *u32, n: usize, buf: Buffer, f: DibFormat, palette: Palette) -> bool {
+pub fn wgdi_encode_row(ptr: *u32, n: usize, buf: Buffer, f: DibFormat, palette: Palette) -> bool can(RawPtr) {
     let src = input::[u32](ptr, n) ?? return false;
     var p = buf.ptr;
     let out = output::[u8](p, buf.len) ?? return false;
@@ -1037,7 +1037,7 @@ pub fn wgdi_region_from_data(transform: u64, buf: Bytes) -> u64 can(Alloc, LockL
         let r = rect(get32(raw, off) as i32, get32(raw, off + 4) as i32, get32(raw, off + 8) as i32, get32(raw, off + 12) as i32);
         try boxes.push(r) else |e| return 0;
     }
-    return wgdi_ext_create_region(boxes.as_ptr(), n);
+    return trust(RawPtr) { wgdi_ext_create_region(boxes.as_ptr(), n) };
 }
 @export("C")
 pub fn wgdi_window_size(bounds: Rect, physical: Point) -> Point {

@@ -11,7 +11,7 @@ import elf.{ LoadPlan, LevmImage, LevmSegment, LevmRuntime, LevmSections, LevmSy
 
 // Interpreter offsets reference the input prefix. A short array still receives the image summary.
 @export("C")
-pub fn levm_elf(prefix: LevmBytes, file_len: u64, check_tls: bool, inout img: LevmImage, dst: *mut LevmSegment, capacity: usize) -> i64 can(Alloc) {
+pub fn levm_elf(prefix: LevmBytes, file_len: u64, check_tls: bool, inout img: LevmImage, dst: *mut LevmSegment, capacity: usize) -> i64 can(RawPtr, Alloc) {
     let b = try prefix.bytes() else |e| return e;
     let plan = try LoadPlan.parse(b, file_len, check_tls) else |e| return e;
     return (move plan).finish(inout img, dst, capacity);
@@ -41,7 +41,7 @@ pub fn levm_stack(spec: LevmStack, inout out: LevmBuffer, inout initial_sp: u64)
     return 0;
 }
 @export("C")
-pub fn levm_resolve(base: LevmBytes, raw: LevmBytes, links: *LevmLink, count: usize, follow: bool, inout out: LevmBuffer) -> i64 can(Alloc) {
+pub fn levm_resolve(base: LevmBytes, raw: LevmBytes, links: *LevmLink, count: usize, follow: bool, inout out: LevmBuffer) -> i64 can(RawPtr, Alloc) {
     out.len = 0;
     try resolve(base, raw, links, count, follow, inout out) else |e| return e;
     return 0;
@@ -103,7 +103,7 @@ fn release(inout addr: usize) can(Alloc) {
     let p = trust(RawPtr) { addr as *mut LinearVec[Space] };
     let pool = trust(RawPtr) { move *p };
     addr = 0;
-    free_typed::[LinearVec[Space]](p);
+    trust(RawPtr) { free_typed::[LinearVec[Space]](p); }
     (move pool).dispose();
 }
 @export("C")

@@ -26,15 +26,12 @@ pub const EDGE: u32 = 0x80000000;
 pub const ONCE: u32 = 0x40000000;
 pub const EVENTS: u32 = 0x201d;
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Endpoint {
     pub peer: usize, ring: Vec[u8], head: usize, pub used: usize,
 }
 impl Endpoint {
     pub fn new() -> Endpoint { return Endpoint { peer: NONE, ring: Vec::[u8].new(), head: 0, used: 0 }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Endpoint { peer: _, ring, head: _, used: _ } = move self;
-        (move ring).dispose();
-    }
     pub fn init(inout self, capacity: usize) -> i64 can(Alloc) {
         try self.ring.reserve(capacity) else |e| return ENOMEM;
         for i in 0usize..capacity { try self.ring.push(0) else |e| return ENOMEM; }
@@ -62,13 +59,10 @@ impl Endpoint {
     }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct MemFile { pub data: Vec[u8], pub seals: u32, writers: usize }
 impl MemFile {
     pub fn new() -> MemFile { return MemFile { data: Vec::[u8].new(), seals: 0, writers: 0 }; }
-    pub fn dispose(own self) can(Alloc) {
-        let MemFile { data, seals: _, writers: _ } = move self;
-        (move data).dispose();
-    }
     pub fn pin_writer(inout self) { self.writers += 1; }
     pub fn unpin_writer(inout self) { self.writers -= 1; }
     pub fn fill(self, offset: usize, out: MutSlice[u8]) -> i64 {
@@ -135,7 +129,7 @@ impl Watch {
         return Watch { file: file, fd: fd, mask: mask, data: data, ready: active, pending: active, disabled: false };
     }
     pub fn dispose(own self) {
-        let Watch { file: _, fd: _, mask: _, data: _, ready: _, pending: _, disabled: _ } = move self;
+        let Watch { .. } = move self;
     }
     pub fn update(inout self, bits: u32, wake: u32) {
         let active = bits & (self.mask | 24) & EVENTS;
@@ -152,6 +146,7 @@ impl Watch {
     }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Description {
     pub identity: i64, pub kind: u32, pub flags: u32, pub refs: usize, pub pos: usize, pub ready: u32,
     pub fs: u64, pub lock_key: u64, pub lock_mode: u32,
@@ -166,12 +161,6 @@ impl Description {
             interval: 0, clock: 0, semaphore: false, pipe: Endpoint.new(), mem: MemFile.new(),
             watches: LinearVec::[Watch].new(), dma_meta: [0u64; 8], bytes: StrBuf.new(), entries: Vec::[usize].new(),
             meta: LfdStat { ..default } };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Description { identity: _, kind: _, flags: _, refs: _, pos: _, ready: _, value: _, interval: _,
-            fs: _, lock_key: _, lock_mode: _, clock: _, semaphore: _, pipe, mem, watches, dma_meta: _, bytes, entries, meta: _ } = move self;
-        (move pipe).dispose(); (move mem).dispose(); (move watches).dispose();
-        (move bytes).dispose(); (move entries).dispose();
     }
     pub fn blocked(self) -> i64 {
         // A blocking call needs a scheduler wait and retry.

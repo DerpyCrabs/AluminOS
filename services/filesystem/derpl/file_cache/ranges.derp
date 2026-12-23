@@ -4,7 +4,7 @@ import clean.{ invalidate, lookup };
 import pool.{ allocate, heap, release, frame, data };
 
 pub struct Snapshot { pub owner: usize, pub runs: Rows[Run], pub trim: Size, pub key: Key }
-pub fn snapshot(addr: usize) -> *mut Snapshot { return trust(RawPtr) { addr as *mut Snapshot }; }
+pub fn snapshot(addr: usize) -> *mut Snapshot can(RawPtr) { return addr as *mut Snapshot; }
 fn inflight(e: *mut Inode) -> Rows[Run] {
     trust(RawPtr) {
         if (*e).flight == 0 || (*e).invalid { return Rows::[Run].empty(); }
@@ -41,7 +41,7 @@ fn covered(e: *mut Inode, offset: u64, end: u64) -> bool {
     }
     return true;
 }
-pub fn prefix(e: *mut Inode, n: u64) -> bool {
+pub fn prefix(e: *mut Inode, n: u64) -> bool can(RawPtr) {
     if n == 0 { return true; }
     if n > 16777216 || e as usize == 0 { return false; }
     if trust(RawPtr) { (*e).whole.len } >= (n as usize) { return true; }
@@ -135,7 +135,7 @@ pub fn read(id: usize, cpu: usize, key: Key, offset: u64, dst: usize, n: usize, 
 fn large(p: usize, cpu: usize, s: *mut Shard, fallback: usize) -> usize can(Alloc) {
     let pages = allocate(p, cpu, MIB, false);
     if pages != 0 { return pages; }
-    let b = pooled(s);
+    let b = trust(RawPtr) { pooled(s) };
     if b != 0 { return b; }
     return heap(p, fallback);
 }
@@ -242,7 +242,7 @@ pub fn write(id: usize, cpu: usize, key: Key, w: Write, src: usize, n: usize) ->
             }
         });
 }
-pub fn resize(p: usize, cpu: usize, e: *mut Inode, size: u64, now: u64, committed: bool) can(Alloc) {
+pub fn resize(p: usize, cpu: usize, e: *mut Inode, size: u64, now: u64, committed: bool) can(RawPtr, Alloc) {
     invalidate(p, cpu, e, if committed { 0u64 } else { size }, 0, true);
     trust(RawPtr) {
         (*e).next_gen();

@@ -103,7 +103,7 @@ fn changed(old: Surface, a: Slice[u8], image: Surface, b: Slice[u8], tile: Rect)
 
 // Adjacent changed tiles form horizontal runs. Match each run against the
 // preceding row only. Extending an earlier run preserves first-pixel order.
-pub fn cpu_damage(old: Surface, previous: Bytes, image: Surface, current: Bytes, out: *mut Rect, n: usize) -> usize can(Alloc) {
+pub fn cpu_damage(old: Surface, previous: Bytes, image: Surface, current: Bytes, out: *mut Rect, n: usize) -> usize can(RawPtr, Alloc) {
     let b = current.get() ?? return usize.MAX;
     if !valid(image, b) { return usize.MAX; }
     if old.token == 0 || old.gpu || old.width != image.width || old.height != image.height || old.bgra != image.bgra {
@@ -154,7 +154,7 @@ pub fn cpu_damage(old: Surface, previous: Bytes, image: Surface, current: Bytes,
 
 // The caller owns both allocations. Transfer only active pixels, preserving
 // the image format, geometry and stride while leaving damage untouched.
-pub fn snapshot(inout d: Desktop, id: u64, token: u64, next: u64, src: Bytes, dst: *mut u8, n: usize) -> usize {
+pub fn snapshot(inout d: Desktop, id: u64, token: u64, next: u64, src: Bytes, dst: *mut u8, n: usize) -> usize can(RawPtr) {
     let i = d.index(id) ?? return usize.MAX;
     let s = d.windows.at[i].w.image;
     if s.token == 0 || s.gpu { return 0; }
@@ -172,7 +172,7 @@ pub fn snapshot(inout d: Desktop, id: u64, token: u64, next: u64, src: Bytes, ds
     return need;
 }
 
-pub fn outside(d: Desktop, frame: Rect, b: Rect, out: *mut Rect, n: usize) -> usize {
+pub fn outside(d: Desktop, frame: Rect, b: Rect, out: *mut Rect, n: usize) -> usize can(RawPtr) {
     let screen = d.p.screen;
     if frame.width < screen.width || frame.height < screen.height || !screen.covers(b) { return usize.MAX; }
     let right = b.right() as u32;

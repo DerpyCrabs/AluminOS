@@ -83,15 +83,15 @@ pub fn e4m_history_new() -> *mut u8 can(Alloc) {
     let m = alloc_typed::[Marker](LIMIT);
     let r = alloc_typed::[Efficiency](LIMIT);
     if m as usize == 0 || r as usize == 0 {
-        if m as usize != 0 { free_typed::[Marker](m); }
-        if r as usize != 0 { free_typed::[Efficiency](r); }
-        free_typed::[History](p); return null_mut::[u8]();
+        if m as usize != 0 { trust(RawPtr) { free_typed::[Marker](m); } }
+        if r as usize != 0 { trust(RawPtr) { free_typed::[Efficiency](r); } }
+        trust(RawPtr) { free_typed::[History](p); } return null_mut::[u8]();
     }
     trust(RawPtr) { *p = History { marks: m, records: r, ..default }; }
     return p as *mut u8;
 }
 @export("C")
-pub fn e4m_history_destroy(h: *mut u8) can(Alloc) {
+pub fn e4m_history_destroy(h: *mut u8) can(RawPtr, Alloc) {
     if h as usize == 0 { return; }
     trust(RawPtr) {
         let p = h as *mut History;
@@ -129,7 +129,7 @@ fn trigger(p: *mut History, inode: u32, off: u64, len: u64) -> usize {
     }
 }
 @export("C")
-pub fn e4m_stats(h: *mut u8, inode: u32) -> Stats {
+pub fn e4m_stats(h: *mut u8, inode: u32) -> Stats can(RawPtr) {
     var s = Stats { ..default };
     if h as usize == 0 { return s; }
     trust(RawPtr) {
@@ -150,7 +150,7 @@ pub fn e4m_scale(w: Window, shift: u32, demand_end: u64) -> Window {
     return out;
 }
 @export("C")
-pub fn e4m_history_admit(h: *mut u8, inode: u32, off: u64, len: u64, size: u64, cap: u64) -> Window {
+pub fn e4m_history_admit(h: *mut u8, inode: u32, off: u64, len: u64, size: u64, cap: u64) -> Window can(RawPtr) {
     let none = Window { ..default };
     if h as usize == 0 || len == 0 || off >= size || cap == 0 { return none; }
     trust(RawPtr) {
@@ -172,7 +172,7 @@ pub fn e4m_history_admit(h: *mut u8, inode: u32, off: u64, len: u64, size: u64, 
     }
 }
 @export("C")
-pub fn e4m_remember(h: *mut u8, inode: u32, w: Window) {
+pub fn e4m_remember(h: *mut u8, inode: u32, w: Window) can(RawPtr) {
     if h as usize == 0 { return; }
     trust(RawPtr) {
         let p = h as *mut History;
@@ -197,7 +197,7 @@ pub const DEMAND: u32 = 5;
 @export("C")
 pub const ISSUE: u32 = 6;
 @export("C")
-pub fn e4m_history(h: *mut u8, op: u32, inode: u32, off: u64, len: u64) {
+pub fn e4m_history(h: *mut u8, op: u32, inode: u32, off: u64, len: u64) can(RawPtr) {
     if h as usize == 0 { return; }
     trust(RawPtr) {
         let p = h as *mut History;

@@ -39,7 +39,7 @@ impl Request {
             paused: mode != 0, dirty: false, bodies: 0, decision: 0 };
     }
     pub fn dispose(own self) {
-        let Request { key: _, phase: _, live: _, delivered: _, streamed: _, paused: _, dirty: _, bodies: _, decision: _ } = move self;
+        let Request { .. } = move self;
     }
     fn retire(inout self) {
         if self.delivered && !self.live { self.key = 0; }
@@ -47,6 +47,7 @@ impl Request {
     fn blocked(self) -> bool { return self.paused || self.bodies != 0; }
 }
 struct Lease { item: Record, serial: usize }
+@derive(std.core.dispose.Dispose)
 pub linear struct Supervisor {
     entries: LinearVec[Request], input: Vec[Record], output: Vec[Record], held: Vec[Lease],
     closed: bool, bounded: bool, slots: usize, count: usize, bytes: usize, budget: usize, leases: usize,
@@ -64,13 +65,6 @@ impl Supervisor {
         let held = try Vec::[Lease].filled(requests + slots, vacant) else |e| return Err(CAPACITY);
         return Ok(Supervisor { entries: move entries, input: move input, output: move output, held: move held,
                 closed: false, bounded: bounded, slots: slots, count: 0, bytes: 0, budget: budget, leases: 0 });
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Supervisor { entries, input, output, held, closed: _, bounded: _, slots: _, count: _, bytes: _, budget: _, leases: _ } = move self;
-        (move entries).dispose();
-        (move input).dispose();
-        (move output).dispose();
-        (move held).dispose();
     }
     fn index(self, key: usize) -> usize {
         if key != 0 {

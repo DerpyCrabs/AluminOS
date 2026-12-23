@@ -16,12 +16,12 @@ pub fn e4m_ledger_new() -> *mut u8 can(Alloc) {
     let p = alloc_typed::[Ledger](1);
     if p as usize == 0 { return null_mut::[u8](); }
     let r = alloc_typed::[Run](16);
-    if r as usize == 0 { free_typed::[Ledger](p); return null_mut::[u8](); }
+    if r as usize == 0 { trust(RawPtr) { free_typed::[Ledger](p); } return null_mut::[u8](); }
     trust(RawPtr) { *p = Ledger { claims: Vec::[Claim].new(), runs: r, ..default }; }
     return p as *mut u8;
 }
 @export("C")
-pub fn e4m_ledger_destroy(h: *mut u8) can(Alloc) {
+pub fn e4m_ledger_destroy(h: *mut u8) can(RawPtr, Alloc) {
     if h as usize == 0 { return; }
     trust(RawPtr) {
         let p = h as *mut Ledger;
@@ -37,7 +37,7 @@ pub fn e4m_validate_claim(c: Claim) -> u32 {
 // Stage storage before invoking the reservation hook. A failed hook
 // discards just the staged claim, preserving the previous accepted prefix.
 @export("C")
-pub fn e4m_reserve(h: *mut u8, c: Claim) -> u32 can(Alloc) {
+pub fn e4m_reserve(h: *mut u8, c: Claim) -> u32 can(RawPtr, Alloc) {
     if h as usize == 0 { return STATE; }
     trust(RawPtr) {
         let p = h as *mut Ledger;
@@ -49,7 +49,7 @@ pub fn e4m_reserve(h: *mut u8, c: Claim) -> u32 can(Alloc) {
     }
 }
 @export("C")
-pub fn e4m_reserved(h: *mut u8, error: u32) -> u32 {
+pub fn e4m_reserved(h: *mut u8, error: u32) -> u32 can(RawPtr) {
     if h as usize == 0 { return STATE; }
     trust(RawPtr) {
         let p = h as *mut Ledger;
@@ -60,7 +60,7 @@ pub fn e4m_reserved(h: *mut u8, error: u32) -> u32 {
     return error;
 }
 @export("C")
-pub fn e4m_account(h: *mut u8, claims: usize, groups: usize) -> Account {
+pub fn e4m_account(h: *mut u8, claims: usize, groups: usize) -> Account can(RawPtr) {
     var a = Account { ..default };
     if h as usize == 0 { return a; }
     trust(RawPtr) {
@@ -80,7 +80,7 @@ pub fn e4m_account(h: *mut u8, claims: usize, groups: usize) -> Account {
     return a;
 }
 @export("C")
-pub fn e4m_defer(h: *mut u8) -> u32 {
+pub fn e4m_defer(h: *mut u8) -> u32 can(RawPtr) {
     if h as usize == 0 { return STATE; }
     trust(RawPtr) {
         let p = h as *mut Ledger;
@@ -91,7 +91,7 @@ pub fn e4m_defer(h: *mut u8) -> u32 {
 // When count differs from accepted, run rollback_allocations first.
 // On success replay all accepted claims in order, stopping at first error.
 @export("C")
-pub fn e4m_rollback(h: *mut u8, error: u32) -> u32 {
+pub fn e4m_rollback(h: *mut u8, error: u32) -> u32 can(RawPtr) {
     if h as usize == 0 { return STATE; }
     trust(RawPtr) {
         let p = h as *mut Ledger;
@@ -102,7 +102,7 @@ pub fn e4m_rollback(h: *mut u8, error: u32) -> u32 {
     }
 }
 @export("C")
-pub fn e4m_replay(h: *mut u8, i: usize) -> Claim {
+pub fn e4m_replay(h: *mut u8, i: usize) -> Claim can(RawPtr) {
     trust(RawPtr) {
         let p = h as *mut Ledger;
         if h as usize == 0 || i >= (*p).accepted { return Claim { ..default }; }
@@ -135,7 +135,7 @@ impl Transaction {
 // Drive transitions from durable completions. An abort does not invoke
 // allocation rollback or synthesize missing durability events.
 @export("C")
-pub fn e4m_transaction(h: *mut u8, event: u32, id: u64) -> u32 {
+pub fn e4m_transaction(h: *mut u8, event: u32, id: u64) -> u32 can(RawPtr) {
     if h as usize == 0 || event < BEGIN || event > ABORT { return STATE; }
     trust(RawPtr) {
         let p = h as *mut Ledger;
@@ -147,7 +147,7 @@ pub fn e4m_transaction(h: *mut u8, event: u32, id: u64) -> u32 {
 fn le16(s: Slice[u8], i: usize) -> u64 { return (s[i] as u64) | ((s[i + 1] as u64) << 8); }
 fn le32(s: Slice[u8], i: usize) -> u64 { return le16(s, i) | (le16(s, i + 2) << 16); }
 @export("C")
-pub fn e4m_leaf(h: *mut u8, data: Bytes, reset: bool) -> u32 {
+pub fn e4m_leaf(h: *mut u8, data: Bytes, reset: bool) -> u32 can(RawPtr) {
     if h as usize == 0 { return STATE; }
     if !data.valid() || data.len < 4 { return CORRUPT; }
     let s = data.slice();
@@ -176,7 +176,7 @@ pub struct Runs { pub ptr: *Run, pub count: usize }
 // A null view skips optional validation for the entire tree. A non-null
 // empty view still calls the validator with the caller's original keep.
 @export("C")
-pub fn e4m_runs(h: *mut u8) -> Runs {
+pub fn e4m_runs(h: *mut u8) -> Runs can(RawPtr) {
     trust(RawPtr) {
         let p = h as *mut Ledger;
         if h as usize == 0 || (*p).count > 16 { return Runs { ptr: null_ptr::[Run](), count: 0 }; }

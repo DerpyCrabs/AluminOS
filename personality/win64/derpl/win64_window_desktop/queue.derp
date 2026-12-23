@@ -42,10 +42,11 @@ pub linear struct Timer { id: u64, hwnd: u64, cb: u64, period: u64, due: u64, se
 
 impl Timer {
     pub fn dispose(own self) {
-        let Timer { id: _, hwnd: _, cb: _, period: _, due: _, seen: _ } = move self;
+        let Timer { .. } = move self;
     }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Queue {
     pub pid: u32,
     pub tid: u64,
@@ -77,14 +78,6 @@ impl Queue {
             com_count: 0,
             multi: false
         };
-    }
-
-    pub fn dispose(own self) can(Alloc) {
-        let Queue {
-            gui: _, pid: _, tid: _, context: _, posts, fresh: _, timers, quit: _, exit_code: _, com_count: _, multi: _
-        } = move self;
-        (move posts).dispose();
-        (move timers).dispose();
     }
 
     pub fn apartment(inout self, init: bool, multi: bool) -> u32 {

@@ -134,16 +134,12 @@ pub struct WpeStep {
     pub data: usize
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Session { seen: Vec[usize] }
 
 impl Session {
     pub fn new() -> Session {
         return Session { seen: Vec::[usize].new() };
-    }
-
-    pub fn dispose(own self) can(Alloc) {
-        let Session { seen } = move self;
-        (move seen).dispose();
     }
 
     fn step(inout self, inout reads: Reads, b: Slice[u8], base: u64, f: WpeFunction, ctx: MutSlice[u8], low: u64, stack: Slice[u8], saved: MutSlice[u8]) -> Result[WpeStep, u32] can(Alloc) {

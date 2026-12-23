@@ -12,7 +12,7 @@ impl Table {
         let Table { serial: _, list } = move self;
         for slot in move list {
             if let Slot.Live(h) = move slot {
-                let ProcessHandle { owner: _, target: _, value: _, access: _ } = move h;
+                let ProcessHandle { .. } = move h;
             }
         }
     }
@@ -82,7 +82,7 @@ fn release(inout t: Table, owner: u32, h: u64) -> bool {
             Slot.Empty => { s = Slot.Empty; },
             Slot.Live(e) => {
                 if owner == 0u32 || (owner == e.owner && (h == 0u64 || e.value == h)) {
-                    let ProcessHandle { owner: _, target: _, value: _, access: _ } = move e;
+                    let ProcessHandle { .. } = move e;
                     s = Slot.Empty;
                     found = true;
                     if h != 0u64 { return true; }

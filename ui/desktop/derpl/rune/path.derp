@@ -12,6 +12,7 @@ pub enum PathOp {
     Close,
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct PathBuilder {
     ops: Vec[PathOp],
 }
@@ -81,11 +82,6 @@ fn clamp_u8(x: f32) -> u8 {
 impl PathBuilder {
     pub fn new() -> PathBuilder {
         return PathBuilder { ops: Vec::[PathOp].new() };
-    }
-
-    pub fn dispose(own self) can(Alloc) {
-        let PathBuilder { ops } = move self;
-        (move ops).dispose();
     }
 
     pub fn clear(inout self) { self.ops.clear(); }

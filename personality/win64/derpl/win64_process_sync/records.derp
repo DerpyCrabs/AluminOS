@@ -82,15 +82,8 @@ pub fn section_key(s: Slice[u8], inout out: Vec[u8]) -> u32 can(Alloc) {
     return 0;
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Extent { pub id: u64, pub offset: u64, pub data: Vec[u8] }
-
-impl Extent {
-
-    pub fn dispose(own self) can(Alloc) {
-        let Extent { id: _, offset: _, data } = move self;
-        (move data).dispose();
-    }
-}
 
 pub fn grow(inout v: Vec[u8], size: usize) -> bool can(Alloc) {
     if size <= v.len() {

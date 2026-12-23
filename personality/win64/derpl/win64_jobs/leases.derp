@@ -21,19 +21,19 @@ struct Table {
 
 @max_stack(4096)
 fn consume(own lease: ChargeLease) {
-    let ChargeLease { block: _, published: _ } = move lease;
+    let ChargeLease { .. } = move lease;
 }
 
 impl Table {
     pub fn dispose(own self) requires(self.serial == 0u64 && self.sequence == 0u64) {
-        let Table { handles, serial: _, charges, high: _, sequence: _ } = move self;
+        let Table { handles, charges, .. } = move self;
         for h in move handles {
             if let HandleSlot.Live(x) = move h {
-                let JobLease { owner: _, job: _, handle: _ } = move x;
+                let JobLease { .. } = move x;
             }
         }
         for item in move charges {
-            if let Slot.Held(x) = move item { let ChargeLease { block: _, published: _ } = move x; }
+            if let Slot.Held(x) = move item { let ChargeLease { .. } = move x; }
         }
     }
 }
@@ -86,7 +86,7 @@ pub fn take(owner: u32, h: u64, inout cursor: usize) -> usize can(LockLevel <= 1
                     HandleSlot.Empty => { slot = HandleSlot.Empty; },
                     HandleSlot.Live(x) => {
                         if x.owner == owner && (h == 0u64 || x.handle == h) {
-                            let JobLease { owner: _, job, handle: _ } = move x;
+                            let JobLease { job, .. } = move x;
                             slot = HandleSlot.Empty;
                             cursor = i + 1usize;
                             return job;
@@ -213,7 +213,7 @@ pub fn purge(pid: u32) can(LockLevel <= 1) {
                     match move h {
                         HandleSlot.Empty => { h = HandleSlot.Empty; },
                         HandleSlot.Live(y) => {
-                            let JobLease { owner: _, job: _, handle: _ } = move y;
+                            let JobLease { .. } = move y;
                             h = HandleSlot.Empty;
                         },
                     }

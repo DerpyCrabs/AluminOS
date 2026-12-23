@@ -9,9 +9,10 @@ pub linear struct Object {
 }
 impl Object {
     pub fn dispose(own self) {
-        let Object { id: _, pid: _, kind: _, guest: _, refs: _, stream: _, count: _ } = move self;
+        let Object { .. } = move self;
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Hub {
     objects: LinearVec[Object], pub streams: LinearVec[Stream], serial: u64, epoch: u64,
     pump: Pump, pcm: Vec[i16], decoded: Vec[[i16; 2]], accum: Vec[[i64; 2]],
@@ -20,10 +21,6 @@ impl Hub {
     pub fn new() -> Hub {
         return Hub { objects: LinearVec::[Object].new(), streams: LinearVec::[Stream].new(), serial: 0, epoch: 0,
             pump: Pump { ..default }, pcm: Vec::[i16].new(), decoded: Vec::[[i16; 2]].new(), accum: Vec::[[i64; 2]].new() };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Hub { objects, streams, serial: _, epoch: _, pump: _, pcm, decoded, accum } = move self;
-        (move objects).dispose(); (move streams).dispose(); (move pcm).dispose(); (move decoded).dispose(); (move accum).dispose();
     }
     // Only a retry of the final release may reach an object while its last period drains.
     fn find(self, pid: u32, id: u64) -> Option[usize] {

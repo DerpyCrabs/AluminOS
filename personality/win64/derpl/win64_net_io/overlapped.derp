@@ -161,7 +161,7 @@ fn nt_status(error: u32) -> u64 {
 // The only eliminator for PendingOverlapped. Ready keeps the address and
 // capacity reserved until status has been written outside the critical section.
 fn complete(own p: PendingOverlapped, bytes: u32, error: u32, immediate: bool, retired: bool) -> Slot {
-    let PendingOverlapped { request, ticket, io, key, skip, sent: _, attached: _ } = move p;
+    let PendingOverlapped { request, ticket, io, key, skip, .. } = move p;
     let notify = !immediate || error == 0u32;
     let count = if error == 0u32 { bytes } else { 0u32 };
     let packet: Option[Packet] = if post_completion(request.event, immediate, error, skip) {
@@ -209,7 +209,7 @@ requires(i < LIMIT) {
                         (other.request.op == CONNECT || other.request.op == SEND) { return PENDING; }
                     }
                 }
-                if g.offset != p.sent { return INVALID_ARG; }
+                if g.offset != p.sent || p.sent > r.length { return INVALID_ARG; }
                 let next = send_stream(p.sent, r.length, g.queued, g.window);
                 if g.bytes != next - p.sent { return INVALID_ARG; }
                 if next != r.length {

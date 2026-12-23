@@ -127,7 +127,7 @@ requires(old_stack != 0u64 && new_stack != 0u64 && old_stack != new_stack) {
             if s.id != old_stack {
                 stack = Stack.Held(move s);
             } else {
-                let StackLease { id: _, recyclable: _ } = move s;
+                let StackLease { .. } = move s;
                 stack = Stack.Held(StackLease { id: new_stack, recyclable: false });
                 ok = true;
             }

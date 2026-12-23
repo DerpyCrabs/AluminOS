@@ -40,7 +40,7 @@ pub fn destroy(id: u64) -> bool can(Alloc, LockLevel <= 1) {
                             (*prior).next = next;
                         }
                     }
-                    free_typed::[Entry](p);
+                    trust(RawPtr) { free_typed::[Entry](p); }
                     (move owner).dispose();
                     return true;
                 }
@@ -75,7 +75,7 @@ pub fn transaction(inout d: Desktop, edit: inout scoped fn(inout Desktop) -> boo
 }
 
 // Borrowed arrays are valid for one call only. The caller supplies live, disjoint storage.
-pub fn input[T](p: *T, n: usize) -> Option[Slice[T]] {
+pub fn input[T](p: *T, n: usize) -> Option[Slice[T]] can(RawPtr) {
     let a = p as usize;
     let size = size_of::[T]();
     if n != 0 && (a == 0 || a % align_of::[T]() != 0 || n > (isize.MAX as usize) / size || n > (usize.MAX - a) / size) { return None; }

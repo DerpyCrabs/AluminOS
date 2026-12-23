@@ -202,7 +202,7 @@ ensures(result.used == c.used && result.gain == c.gain && result.muted == c.mute
 @max_stack(4096)
 fn cancel(inout slot: PeriodReceipt)
 ensures(slot.id == 0u64) {
-    let PeriodReceipt { id: _, spans: _ } = move slot;
+    let PeriodReceipt { .. } = move slot;
     slot = PeriodReceipt { id: 0u64, spans: [Span { ..default }; 8] };
 }
 
@@ -227,7 +227,7 @@ ensures(result != OK || (b.stage.id == 0u64 && owner != 0u64 && token != 0u64)) 
         match move slot {
             Lease.Free => { slot = Lease.Free; return DEVICE; },
             Lease.Open(h) => {
-                let ChannelHandle { owner: _, token: _ } = move h;
+                let ChannelHandle { .. } = move h;
                 slot = Lease.Free;
             },
         }
@@ -398,7 +398,7 @@ ensures(master != 0u8 || (result.left == 0i16 && result.right == 0i16)) {
 fn install(inout stage: PeriodReceipt, id: u64, spans: [Span; 8])
 requires(stage.id == 0u64 && id != 0u64)
 ensures(stage.id == id) {
-    let PeriodReceipt { id: _, spans: _ } = move stage;
+    let PeriodReceipt { .. } = move stage;
     stage = PeriodReceipt { id: id, spans: spans };
 }
 

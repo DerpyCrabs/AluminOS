@@ -52,7 +52,7 @@ impl CacheOwner {
         let p = alloc_typed::[Cache](1);
         if p as usize == 0 { return CacheOwner { address: 0 }; }
         let gates = alloc_typed::[Gate](COUNT);
-        if gates as usize == 0 { free_typed::[Cache](p); return CacheOwner { address: 0 }; }
+        if gates as usize == 0 { trust(RawPtr) { free_typed::[Cache](p); } return CacheOwner { address: 0 }; }
         trust(RawPtr) {
             *p = Cache { config: cfg, gates: gates, counters: [Counter { value: AtomicU64.new(0) }; 7], clock: SpinMutex::[usize].new(0) };
             for i in 0usize..COUNT {
@@ -67,13 +67,13 @@ impl CacheOwner {
         let CacheOwner { address } = move self;
         if address != 0 {
             let p = trust(RawPtr) { address as *mut Cache };
-            free_typed::[Gate](trust(RawPtr) { (*p).gates });
-            free_typed::[Cache](p);
+            trust(RawPtr) { free_typed::[Gate]((*p).gates); }
+            trust(RawPtr) { free_typed::[Cache](p); }
         }
     }
 }
 // Only the ABI teardown path consumes a published handle.
-pub fn dispose_empty(handle: *mut u8) can(Alloc) {
+pub fn dispose_empty(handle: *mut u8) can(RawPtr, Alloc) {
     let owner = CacheOwner { address: handle as usize };
     (move owner).dispose();
 }
@@ -129,7 +129,7 @@ impl ShardGuard {
     }
     pub fn close(own self, write: bool) {
         if write { self.changed(); }
-        let ShardGuard { slot: _, owner: _, index: _ } = move self;
+        let ShardGuard { .. } = move self;
     }
     pub fn data(self) -> usize { return trust(RawPtr) { *self.slot }; }
     pub fn set(self, n: usize) { trust(RawPtr) { *self.slot = n; } }

@@ -211,12 +211,10 @@ pub fn dw_register(id: u64) -> bool can(LockLevel <= 2) {
 }
 
 @max_stack(4096)
-fn consume(inout slot: Flight)
-ensures(match slot { Flight.Empty => true, Flight.Taken(l) => false }) {
+fn consume(own slot: Flight) {
     if let Flight.Taken(l) = move slot {
-        let ReceiptLease { sequence: _, chain: _, receipt: _ } = move l;
+        let ReceiptLease { .. } = move l;
     }
-    slot = Flight.Empty;
 }
 
 @max_stack(4096)
@@ -228,7 +226,9 @@ pub fn dw_unregister(id: u64) -> bool can(LockLevel <= 2) {
             let slot = inout s.windows[i];
             if let Window.Live(w) = move slot { let WindowLease { id: _ } = move w; }
             slot = Window.Empty;
-            consume(inout s.flights[i]);
+            let flight = inout s.flights[i];
+            consume(move flight);
+            flight = Flight.Empty;
             s.close[i] = false;
             return true;
         });
@@ -508,10 +508,10 @@ requires(before == (match slot { Flight.Empty => 0u64, Flight.Taken(l) => l.sequ
 ensures(result == (before == sequence))
 ensures(!result || (match slot { Flight.Empty => true, Flight.Taken(l) => false }))
 ensures(result || (match slot { Flight.Empty => 0u64, Flight.Taken(l) => l.sequence }) == before) {
-    if let Flight.Taken(l) = slot {
-        if l.sequence == sequence { consume(inout slot); return true; }
-    }
-    return false;
+    if before != sequence { return false; }
+    consume(move slot);
+    slot = Flight.Empty;
+    return true;
 }
 
 @max_stack(4096)

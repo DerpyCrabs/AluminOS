@@ -55,7 +55,7 @@ impl Pool {
         let Pool { streams: _, leases } = move self;
         for slot in move leases {
             if let Slot.Held(l) = move slot {
-                let BufferLease { ticket: _, reserved: _ } = move l;
+                let BufferLease { .. } = move l;
             }
         }
     }
@@ -194,7 +194,7 @@ pub fn release_buffer(i: usize, epoch: u64, ticket: u64, written: u32) -> u32 ca
                         return SIZE;
                     }
                     let next = publish(s.cap, s.used, l.reserved, written);
-                    let BufferLease { ticket: _, reserved: _ } = move l;
+                    let BufferLease { .. } = move l;
                     slot = Slot.Empty;
                     p.streams[i].used = next;
                     return 0u32;

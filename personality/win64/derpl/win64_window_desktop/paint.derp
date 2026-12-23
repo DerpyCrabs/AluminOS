@@ -6,15 +6,11 @@ pub struct Damage { pub area: Rect, pub erase: bool = false }
 
 pub fn clean() -> Damage { return Damage { area: Rect { ..default }, ..default }; }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct PaintRegion { pieces: Vec[Rect], erase: bool, pub fresh: bool }
 
 impl PaintRegion {
     pub fn new() -> PaintRegion { return PaintRegion { pieces: Vec::[Rect].new(), erase: false, fresh: false }; }
-
-    pub fn dispose(own self) can(Alloc) {
-        let PaintRegion { pieces, erase: _, fresh: _ } = move self;
-        (move pieces).dispose();
-    }
 
     pub fn dirty(self) -> bool { return !self.pieces.is_empty(); }
 

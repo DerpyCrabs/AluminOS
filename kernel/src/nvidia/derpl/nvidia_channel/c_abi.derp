@@ -50,9 +50,9 @@ fn discard(own b: Batch) {
         Batch.Empty => {},
         Batch.Building(k) => {
             let KickoffLease { entries, rejected: _ } = move k;
-            let EntryLease { generation: _, count: _ } = move entries;
+            let EntryLease { .. } = move entries;
         },
-        Batch.Live(e) => { let EntryLease { generation: _, count: _ } = move e; },
+        Batch.Live(e) => { let EntryLease { .. } = move e; },
     }
 }
 
@@ -60,7 +60,7 @@ impl Device {
     // Permanent SDK table. Keep the dead by-value destructor unannotated
     // because clang 18 can spill the entire aggregate on aarch64.
     pub fn dispose(own self) requires(self.objects == 0usize && self.mode == 0u32) {
-        let Device { epoch: _, serial: _, mode: _, cap: _, queues: _, slots, imports, scans, uses: _, objects: _, displayed: _ } = move self;
+        let Device { slots, imports, scans, .. } = move self;
         for b in move slots { discard(move b); }
         for item in move imports {
             match move item {

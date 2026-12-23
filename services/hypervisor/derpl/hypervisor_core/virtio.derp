@@ -81,7 +81,7 @@ ensures(result.phase == 0u32 && result.loaded == 0usize) {
 
 pub fn detach(own d: Device, inout work: Drain)
 ensures(work.phase == 0u32 && work.loaded == 0usize) {
-    let Device { id: _, sectors: _, regs: _ } = move d;
+    let Device { .. } = move d;
     work.phase = 0u32;
     work.loaded = 0usize;
     work.req = request(0u16);

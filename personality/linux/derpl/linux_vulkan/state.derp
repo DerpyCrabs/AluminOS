@@ -48,6 +48,7 @@ pub struct LvkFrame {
 struct Owner { memory: u64, device: u64, refs: usize }
 struct Semaphore { handle: u64, device: u64, queue: u64 = 0, pins: usize = 0, dead: bool = false }
 struct Sync { serial: u64, sem: u64, ready: bool = false }
+@derive(std.core.dispose.Dispose)
 pub linear struct Graph {
     objects: Vec[LvkObject], images: Vec[LvkImage], memory: Vec[LvkMemory], owners: Vec[Owner],
     semaphores: Vec[Semaphore], buffers: Vec[LvkFile], frames: Vec[LvkFrame], syncs: Vec[Sync], serial: u64,
@@ -57,11 +58,6 @@ impl Graph {
         return Graph { objects: Vec::[LvkObject].new(), images: Vec::[LvkImage].new(), memory: Vec::[LvkMemory].new(),
             owners: Vec::[Owner].new(), semaphores: Vec::[Semaphore].new(), buffers: Vec::[LvkFile].new(),
             frames: Vec::[LvkFrame].new(), syncs: Vec::[Sync].new(), serial: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Graph { objects, images, memory, owners, semaphores, buffers, frames, syncs, serial: _ } = move self;
-        (move objects).dispose(); (move images).dispose(); (move memory).dispose(); (move owners).dispose();
-        (move semaphores).dispose(); (move buffers).dispose(); (move frames).dispose(); (move syncs).dispose();
     }
     // Every dispatch uses this index, including commands recorded in a large pool.
     fn lower(self, h: u64) -> usize {

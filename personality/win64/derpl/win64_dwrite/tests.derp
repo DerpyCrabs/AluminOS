@@ -40,7 +40,7 @@ fn fixture(weight: u32, style: u32) -> [u8; 800] {
     put_word(inout data, 524, 3);
     return data;
 }
-fn font(weight: u32, style: u32, name: Slice[u16]) -> usize can(Alloc, Panic, LockLevel <= 1) {
+fn font(weight: u32, style: u32, name: Slice[u16]) -> usize can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let data = fixture(weight, style);
     let map = [Mapping { code: 32, glyph: 1 }, Mapping { code: 65, glyph: 2 }];
     let shapes = [Shape { advance: 600.0, ..default }, Shape { advance: 250.0, ..default }, Shape { advance: 500.0, left: 10, top: -700, width: 480, height: 740 }];
@@ -50,18 +50,18 @@ fn font(weight: u32, style: u32, name: Slice[u16]) -> usize can(Alloc, Panic, Lo
     assert_eq(alias.status, OK);
     return alias.count;
 }
-fn start(s: Slice[u16], width: f32) can(Alloc, Panic, LockLevel <= 1) {
+fn start(s: Slice[u16], width: f32) can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     let a = [65u16];
     assert_eq(font(400, 0, a[..]), 0usize);
     assert_eq(wdw_create_format(1, 10, Format { size: 20.0, ..default }, wide(a[..]), none()), OK);
     assert_eq(wdw_create_layout(1, 11, 10, wide(s), width, 200.0, 1.0, 1.0, 0), OK);
 }
-fn settings() -> Settings can(Alloc, Panic, LockLevel <= 1) {
+fn settings() -> Settings can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     var s = Settings { ..default };
     assert_eq(wdw_get_settings(1, 11, trust(RawPtr) { raw_mut(inout s) }), OK);
     return s;
 }
-fn metrics() -> Metrics can(Alloc, Panic, LockLevel <= 1) {
+fn metrics() -> Metrics can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     var m = Metrics { ..default };
     assert_eq(wdw_text_metrics(1, 11, trust(RawPtr) { raw_mut(inout m) }), OK);
     return m;
@@ -70,7 +70,7 @@ fn set(key: u32, v: u64, pos: u32, len: u32) -> i32 can(Alloc, LockLevel <= 1) {
     return wdw_set_range(1, 11, 0, pos, len, key, v, none());
 }
 @test
-fn family_and_face_order() can(Alloc, Panic, LockLevel <= 1) {
+fn family_and_face_order() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let a = [65u16]; let lower = [97u16]; let b = [66u16];
     assert_eq(font(400, 0, a[..]), 0usize);
@@ -92,7 +92,7 @@ fn family_and_face_order() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wdw_match_font(1, 78, none(), 400, 0, 5, usize.MAX).status, FAIL);
 }
 @test
-fn glyph_indices_and_design() can(Alloc, Panic, LockLevel <= 1) {
+fn glyph_indices_and_design() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let a = [65u16]; start(a[..], 100.0);
     let cp = [65u32, 0x110000u32, 32u32, 0xd800u32];
@@ -111,7 +111,7 @@ fn glyph_indices_and_design() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wdw_fragment(1, 0, u64.MAX, 2).status, FAIL);
 }
 @test
-fn names_and_fallback() can(Alloc, Panic, LockLevel <= 1) {
+fn names_and_fallback() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let a = [65u16, 32u16, 66u16]; let _ = font(700, 2, a[..]);
     var buf = [0u16; 32];
@@ -127,7 +127,7 @@ fn names_and_fallback() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(missing.count, 1usize); assert_eq(missing.face, usize.MAX);
 }
 @test
-fn wrap_crlf_and_trailing_line() can(Alloc, Panic, LockLevel <= 1) {
+fn wrap_crlf_and_trailing_line() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let u = [65u16, 65u16, 32u16, 65u16, 65u16, 13u16, 10u16]; start(u[..], 21.0);
     let m = metrics(); assert_eq(m.lines, 3u32); assert_eq(m.width, 20.0); assert_eq(m.full, 25.0); assert_eq(m.height, 63.0);
@@ -141,7 +141,7 @@ fn wrap_crlf_and_trailing_line() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(metrics().lines, 2u32);
 }
 @test
-fn utf16_clusters_and_ranges() can(Alloc, Panic, LockLevel <= 1) {
+fn utf16_clusters_and_ranges() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let u = [65u16, 0xd83du16, 0xde00u16, 66u16, 10u16]; start(u[..], 200.0);
     let z = Cluster { advance: 0.0, packed: 0 }; var c = [z; 4];
@@ -154,7 +154,7 @@ fn utf16_clusters_and_ranges() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wdw_get_range(1, 11, 1, WEIGHT, false, null_mut::[u16](), 0).length, u32.MAX);
 }
 @test
-fn hits_and_alignment() can(Alloc, Panic, LockLevel <= 1) {
+fn hits_and_alignment() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let u = [65u16, 65u16, 10u16, 65u16]; start(u[..], 100.0);
     var s = settings(); s.align = 2; s.paragraph = 1; s.spacing = 1; s.line_height = 30.0; s.baseline = 22.0;
@@ -171,7 +171,7 @@ fn hits_and_alignment() can(Alloc, Panic, LockLevel <= 1) {
 }
 
 @test
-fn format_validation_and_snapshot() can(Alloc, Panic, LockLevel <= 1) {
+fn format_validation_and_snapshot() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let a = [65u16]; start(a[..], 100.0);
     let nan = f32_from_bits(0x7fc00000);
@@ -194,7 +194,7 @@ fn format_validation_and_snapshot() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(set(STYLE, 3, 0, 0), INVALID); assert_eq(set(STRETCH, 10, 0, 1), INVALID); assert_eq(set(SIZE, 0, 0, 4), INVALID);
 }
 @test
-fn strings_overrides_and_intervals() can(Alloc, Panic, LockLevel <= 1) {
+fn strings_overrides_and_intervals() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let a = [65u16]; start(a[..], 80.0);
     let s = [0xd83du16, 0xde00u16, 97u16];
@@ -215,7 +215,7 @@ fn strings_overrides_and_intervals() can(Alloc, Panic, LockLevel <= 1) {
     }
 }
 @test
-fn references_and_stale_edits() can(Alloc, Panic, LockLevel <= 1) {
+fn references_and_stale_edits() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let a = [65u16]; start(a[..], 80.0);
     let v = wdw_life(1, 11).revision;
@@ -230,7 +230,7 @@ fn references_and_stale_edits() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wdw_references(1, 11, 0, true, null_mut::[u64](), 0).status, OK);
 }
 @test
-fn pid_isolation_and_lifecycle() can(Alloc, Panic, LockLevel <= 1) {
+fn pid_isolation_and_lifecycle() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let a = [65u16]; start(a[..], 100.0);
     assert_eq(wdw_create_typography(2, 11), OK);
@@ -245,7 +245,7 @@ fn pid_isolation_and_lifecycle() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wdw_release(2, 11, 0).refs, 0u32); assert_eq(wdw_life(2, 11).status, INVALID);
 }
 @test
-fn bitmap_blend_and_resize() can(Alloc, Panic, LockLevel <= 1) {
+fn bitmap_blend_and_resize() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     assert_eq(wdw_create_bitmap(1, 7, 42, 43, 0, 0), OK);
     var b = Bitmap { xf: Matrix { ..default }, ..default };
@@ -270,7 +270,7 @@ fn bitmap_blend_and_resize() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(b.dc, 42u64); assert_eq(b.dib, 44u64); assert_eq(b.xf.dx, 0.0);
 }
 @test
-fn lcd_and_failed_run_are_atomic() can(Alloc, Panic, LockLevel <= 1) {
+fn lcd_and_failed_run_are_atomic() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     assert_eq(wdw_create_bitmap(1, 7, 42, 43, 1, 1), OK);
     let bg = 0xff010203u32;
@@ -288,7 +288,7 @@ fn lcd_and_failed_run_are_atomic() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wdw_pixels(1, 7, trust(RawPtr) { raw_mut(inout pixel) }, 1).status, OK); assert_eq(pixel, 0xffff0203u32);
 }
 @test
-fn params_and_errors() can(Alloc, Panic, LockLevel <= 1) {
+fn params_and_errors() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     assert_eq(wdw_create_params(1, 7, null_ptr::[Params]()), OK);
     var p = Params { ..default }; assert_eq(wdw_params(1, 7, trust(RawPtr) { raw_mut(inout p) }), OK);
@@ -304,7 +304,7 @@ fn params_and_errors() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wdw_draw_glyphs(1, 9, 0, run, null_ptr::[Sample](), 0, null_ptr::[u8](), 0).status, NOT_IMPL);
 }
 @test
-fn dynamic_lines_objects_and_runs() can(Alloc, Panic, LockLevel <= 1) {
+fn dynamic_lines_objects_and_runs() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     var units = try Vec::[u16].filled(8193, 65) else |e| { assert(false); return; };
     defer (move units).dispose();
@@ -320,7 +320,7 @@ fn dynamic_lines_objects_and_runs() can(Alloc, Panic, LockLevel <= 1) {
 }
 
 @test
-fn analysis_lcd_phase_and_clipping() can(Alloc, Panic, LockLevel <= 1) {
+fn analysis_lcd_phase_and_clipping() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let run = Origin { em: 20.0, ..default };
     let m = Sample { shape: Shape { width: 1, height: 1, ..default }, ..default };
@@ -339,7 +339,7 @@ fn analysis_lcd_phase_and_clipping() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wdw_release(1, 7, 0).refs, 0u32);
 }
 @test
-fn analysis_mono_and_overlap() can(Alloc, Panic, LockLevel <= 1) {
+fn analysis_mono_and_overlap() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let run = Origin { em: 20.0, ..default };
     let m = Sample { shape: Shape { width: 2, height: 1, ..default }, ..default };
@@ -357,7 +357,7 @@ fn analysis_mono_and_overlap() can(Alloc, Panic, LockLevel <= 1) {
     }
 }
 @test
-fn font_sets_alias_filter_and_loaders() can(Alloc, Panic, LockLevel <= 1) {
+fn font_sets_alias_filter_and_loaders() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let name = [65u16]; let alias = [66u16];
     let _ = font(400, 0, name[..]);
@@ -386,7 +386,7 @@ fn font_sets_alias_filter_and_loaders() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wdw_registration(1, key, -1), INVALID);
 }
 @test
-fn draw_run_data_and_map() can(Alloc, Panic, LockLevel <= 1) {
+fn draw_run_data_and_map() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let u = [65u16, 0xd83du16, 0xde00u16, 65u16, 10u16, 65u16]; start(u[..], 200.0);
     assert_eq(set(EFFECT, 77, 1, 2), OK);
@@ -407,7 +407,7 @@ fn draw_run_data_and_map() can(Alloc, Panic, LockLevel <= 1) {
 }
 
 @test
-fn reference_delta_is_transactional() can(Alloc, Panic, LockLevel <= 1) {
+fn reference_delta_is_transactional() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let a = [65u16]; start(a[..], 100.0);
     assert_eq(set(EFFECT, 50, 0, 1), OK);
@@ -426,7 +426,7 @@ fn reference_delta_is_transactional() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wdw_plan_references(1, 11, 9, 0, 0, 60, null_mut::[u64](), 0).retain, 0u64);
 }
 @test
-fn family_source_and_locality() can(Alloc, Panic, LockLevel <= 1) {
+fn family_source_and_locality() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let a = [65u16]; start(a[..], 100.0);
     let idx = 0usize;
@@ -439,7 +439,7 @@ fn family_source_and_locality() can(Alloc, Panic, LockLevel <= 1) {
 }
 
 @test
-fn stream_content_and_metric_tables() can(Alloc, Panic, LockLevel <= 1) {
+fn stream_content_and_metric_tables() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let a = [65u16]; start(a[..], 100.0);
     var data = fixture(400, 0);
@@ -471,7 +471,7 @@ fn guest_layout_request() can(Alloc, Panic, LockLevel <= 1) {
 }
 
 @test
-fn guest_interfaces() can(Alloc, Panic, LockLevel <= 1) {
+fn guest_interfaces() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let a = [65u16]; start(a[..], 100.0);
     let fmt = wdw_iid(0x4fd331d79c906818, 0x5ab55d225e7c51a1);
@@ -487,7 +487,7 @@ fn guest_interfaces() can(Alloc, Panic, LockLevel <= 1) {
     assert_eq(wdw_number_substitution(2), OK); assert_eq(wdw_number_substitution(0), NOT_IMPL);
 }
 @test
-fn empty_output_and_counts() can(Alloc, Panic, LockLevel <= 1) {
+fn empty_output_and_counts() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
     defer wdw_reset();
     let a = [65u16]; start(a[..0], 100.0);
     let r = wdw_line_metrics(1, 11, null_mut::[LineMetrics](), 1);

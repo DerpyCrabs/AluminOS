@@ -35,7 +35,7 @@ impl Table {
     fn remove(inout self, id: usize, base: usize, i: usize) -> usize can(Alloc) {
         let r = self.rows.remove(i) ?? return 0;
         r.name.release();
-        if base == I { free_typed::[Inode](inode_ptr(r.payload)); }
+        if base == I { trust(RawPtr) { free_typed::[Inode](inode_ptr(r.payload)); } }
         if base == DIR {
             let n = cost(r.payload);
             let _ = add(id, BYTES, 0u64 -% (n as u64));

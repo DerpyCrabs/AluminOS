@@ -32,7 +32,7 @@ static TIMERS: StaticIrqLinearOrderedMutex[TimerTable, 2] = StaticIrqLinearOrder
 
 @max_stack(4096)
 fn drop_timer(own t: TimerLease) {
-    let TimerLease { owner_tid: _, hwnd: _, id: _, period_ns: _, next_fire_ns: _, cb: _, seen: _ } = move t;
+    let TimerLease { .. } = move t;
 }
 
 @max_stack(4096)

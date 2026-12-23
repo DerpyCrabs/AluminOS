@@ -199,56 +199,22 @@ StaticIrqLinearOrderedMutex::[TimerTable[PoolWaitLease], 4].new(TimerTable::[Poo
 
 @max_stack(4096)
 fn retire_waitable_timer(own lease: WaitableTimerLease) {
-    let WaitableTimerLease {
-        manual_reset: _,
-        armed: _,
-        deadline_ns: _,
-        period_ns: _,
-        completion: _,
-        arg: _,
-        generation: _,
-    } = move lease;
+    let WaitableTimerLease { .. } = move lease;
 }
 
 @max_stack(4096)
 fn retire_pool_work(own lease: PoolWorkLease) {
-    let PoolWorkLease {
-        pfn: _,
-        ctx: _,
-        pending: _,
-        active: _,
-        closing: _,
-    } = move lease;
+    let PoolWorkLease { .. } = move lease;
 }
 
 @max_stack(4096)
 fn retire_pool_timer(own lease: PoolTimerLease) {
-    let PoolTimerLease {
-        pfn: _,
-        ctx: _,
-        armed: _,
-        deadline_ns: _,
-        period_ns: _,
-        window_ms: _,
-        active: _,
-        closing: _,
-        generation: _,
-    } = move lease;
+    let PoolTimerLease { .. } = move lease;
 }
 
 @max_stack(4096)
 fn retire_pool_wait(own lease: PoolWaitLease) {
-    let PoolWaitLease {
-        pfn: _,
-        ctx: _,
-        handle: _,
-        armed: _,
-        has_deadline: _,
-        deadline_ns: _,
-        active: _,
-        closing: _,
-        generation: _,
-    } = move lease;
+    let PoolWaitLease { .. } = move lease;
 }
 
 @max_stack(4096)

@@ -9,15 +9,8 @@ pub struct Io {
     pub immediate: bool = false, pub claimed: bool = false, pub dest: u64 = 0,
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Request { pub data: Io, pub bytes: Vec[u8] }
-
-impl Request {
-
-    pub fn dispose(own self) can(Alloc) {
-        let Request { data: _, bytes } = move self;
-        (move bytes).dispose();
-    }
-}
 
 pub fn status(error: u32, pipe: bool) -> u64 {
     if error == 0 { return 0; }

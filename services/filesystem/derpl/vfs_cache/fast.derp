@@ -45,9 +45,9 @@ pub fn clear_local(id: usize, cpu: usize) can(Alloc, LockLevel <= 1) {
             if p as usize == 0 { return false; }
             for i in 0usize..384usize {
                 let addr = trust(RawPtr) { (*p).slots[i] };
-                if addr != 0 { free_typed::[Slot](item(addr)); }
+                if addr != 0 { trust(RawPtr) { free_typed::[Slot](item(addr)); } }
             }
-            free_typed::[Local](p);
+            trust(RawPtr) { free_typed::[Local](p); }
             g.set(0);
             return true;
         });
@@ -132,7 +132,7 @@ pub fn fast_put(id: usize, q: Path, s: FastStat, current_fc: u64) -> bool can(Al
 }
 // The caller supplies a stable array of current file-cache shard sequences.
 // With no array, only entries independent of that cache can hit.
-pub fn fast_get(id: usize, q: Path, fc: *u64, n: usize) -> FastStat can(Alloc, LockLevel <= 1) {
+pub fn fast_get(id: usize, q: Path, fc: *u64, n: usize) -> FastStat can(RawPtr, Alloc, LockLevel <= 1) {
     if !q.path.valid() || q.path.len == 0 || q.path.len > 224 || !fits::[u64](fc as usize, n) { return no_stat(); }
     let h = q.path.hash(SEED);
     let b = base(h, true);

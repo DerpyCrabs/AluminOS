@@ -38,7 +38,7 @@ pub struct Inode {
     pub handles: AtomicU64, pub errseq: u32 = 0, pub error: u32 = 0
 }
 pub fn blank() -> Clean { return Clean { index: 0, b: 0, len: 0, tick: 0, touched: AtomicU64.new(0) }; }
-pub fn node(addr: usize) -> *mut Inode { return trust(RawPtr) { addr as *mut Inode }; }
+pub fn node(addr: usize) -> *mut Inode can(RawPtr) { return addr as *mut Inode; }
 impl Inode {
     pub fn changed(self) -> bool { return self.dirty.len != 0 || self.trim.known; }
     pub fn pending(self) -> bool { return self.changed() || self.flight != 0; }
@@ -103,11 +103,11 @@ impl Shard {
         return p as usize;
     }
     pub fn remove(inout self, p: usize, cpu: usize, i: usize) can(Alloc) {
-        let e = node(self.entries.get(i).addr);
+        let e = trust(RawPtr) { node(self.entries.get(i).addr) };
         trust(RawPtr) {
             (*e).clear(p, cpu);
         }
-        free_typed::[Inode](e);
+        trust(RawPtr) { free_typed::[Inode](e); }
         self.entries.erase(i, 1);
     }
     pub fn link_pos(self, key: Key) -> usize {
@@ -171,7 +171,7 @@ pub fn policy(id: usize) -> Policy {
     return Policy { background: bg, hard: max(bg, min(max(h / 2, 16 * MIB), 512 * MIB)),
         clean: limit, target: limit * 3 / 4, pass: min(max(h / 8, 4 * MIB), 64 * MIB), ..default };
 }
-pub fn seed(id: usize, s: *mut Shard) {
+pub fn seed(id: usize, s: *mut Shard) can(RawPtr) {
     trust(RawPtr) {
         if (*s).num != 0 { return; }
         var guard = match (*cache(id)).recycled.try_lock() { Some(v) => move v, None => return };
@@ -180,14 +180,14 @@ pub fn seed(id: usize, s: *mut Shard) {
         (move guard).unlock();
     }
 }
-pub fn pooled(s: *mut Shard) -> usize {
+pub fn pooled(s: *mut Shard) -> usize can(RawPtr) {
     trust(RawPtr) {
         if (*s).num == 0 { return 0; }
         (*s).num -= 1;
         return (*s).local[(*s).num];
     }
 }
-pub fn recycle(id: usize, s: *mut Shard, b: usize) -> bool {
+pub fn recycle(id: usize, s: *mut Shard, b: usize) -> bool can(RawPtr) {
     if physical(b) || frame(b).bytes != MIB || !unique(b) { return false; }
     trust(RawPtr) {
         if (*s).num < 2 { (*s).local[(*s).num] = b; (*s).num += 1; return true; }
@@ -212,7 +212,7 @@ impl CacheOwner {
         let cpus = alloc_typed::[Cpu](64);
         let p = create(h);
         if slots as usize == 0 || cpus as usize == 0 || p == 0 {
-            free_typed::[Cache](c); free_typed::[Shard](slots); free_typed::[Cpu](cpus);
+            trust(RawPtr) { free_typed::[Cache](c); free_typed::[Shard](slots); free_typed::[Cpu](cpus); }
             if p != 0 { destroy(p); }
             return CacheOwner { address: 0 };
         }
@@ -226,13 +226,13 @@ impl CacheOwner {
         set(c as usize, HEAP, heap); set(c as usize, RAM, ram);
         return CacheOwner { address: c as usize };
     }
-    pub fn publish(own self) -> *mut u8 { let CacheOwner { address } = move self; return ptr(address); }
+    pub fn publish(own self) -> *mut u8 { let CacheOwner { address } = move self; return trust(RawPtr) { ptr(address) }; }
     fn dispose(own self) can(Alloc) {
         let CacheOwner { address } = move self;
         let c = cache(address);
         destroy(bank(address));
         trust(RawPtr) { free_typed::[Shard]((*c).shards); free_typed::[Cpu]((*c).cpus); }
-        free_typed::[Cache](c);
+        trust(RawPtr) { free_typed::[Cache](c); }
     }
 }
 // Exclusive teardown. A live pin or writeback batch keeps the owner alive.
@@ -265,7 +265,7 @@ pub fn teardown(id: usize, final: bool) -> bool can(Alloc) {
     return true;
 }
 
-pub fn publish(s: *mut Shard) { trust(RawPtr) { let _ = (*s).seq.fetch_add(1, Ordering.Release); } }
+pub fn publish(s: *mut Shard) can(RawPtr) { let _ = (*s).seq.fetch_add(1, Ordering.Release); }
 // Resolve under the original lock, releasing it before acquiring the real
 // shard. Even an unsuccessful write probe advances that shard's sequence.
 pub fn access[R](id: usize, key: Key, write: bool, f: inout scoped fn(*mut Shard, Key) -> R can(Alloc)) -> R can(Alloc, LockLevel <= 1) {
@@ -276,7 +276,7 @@ pub fn access[R](id: usize, key: Key, write: bool, f: inout scoped fn(*mut Shard
         if write {
             let g = trust(RawPtr) { (*s).lock.write() };
             defer (move g).unlock();
-            defer publish(s);
+            defer { trust(RawPtr) { publish(s); } }
             let dest = trust(RawPtr) { (*s).resolve(k) };
             if !redirected && !dest.same(k) { k = dest; redirected = true; continue; }
             return f(s, k);
@@ -290,10 +290,10 @@ pub fn access[R](id: usize, key: Key, write: bool, f: inout scoped fn(*mut Shard
     }
 }
 pub struct Before { pub dirty: bool, pub bytes: usize, pub clean: usize }
-pub fn before(e: *mut Inode) -> Before {
+pub fn before(e: *mut Inode) -> Before can(RawPtr) {
     return trust(RawPtr) { Before { dirty: (*e).changed(), bytes: (*e).dirty_bytes, clean: (*e).clean_bytes } };
 }
-pub fn account(id: usize, e: *mut Inode, old: Before, wake: bool) -> bool {
+pub fn account(id: usize, e: *mut Inode, old: Before, wake: bool) -> bool can(RawPtr) {
     let now = before(e);
     let prev = delta(id, DIRTY, old.bytes, now.bytes);
     let _ = delta(id, CLEAN, old.clean, now.clean);

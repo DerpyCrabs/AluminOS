@@ -7,15 +7,12 @@ pub struct FileStat {
     pub key: u64 = 0, pub size: u64 = 0, pub inode: u32 = 0, pub kind: u32 = 0,
     pub created: u64 = 0, pub accessed: u64 = 0, pub written: u64 = 0,
 }
+@derive(std.core.dispose.Dispose)
 linear struct Path {
     key: u64, parent: u64, name: Vec[u8], stat: FileStat, tick: u64, volatile: bool,
     listing: Vec[FileStat], listed: bool, hit: u64,
 }
 impl Path {
-    pub fn dispose(own self) can(Alloc) {
-        let Path { key: _, parent: _, name, stat: _, tick: _, volatile: _, listing, listed: _, hit: _ } = move self;
-        (move name).dispose(); (move listing).dispose();
-    }
     fn clear(inout self) can(Alloc) {
         self.listed = false;
         self.listing.clear();
@@ -29,15 +26,12 @@ fn same(a: Slice[u8], b: Slice[u8], exact: bool) -> bool {
     }
     return true;
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Directory {
     paths: LinearVec[Path], tick: u64,
 }
 impl Directory {
     pub fn new() -> Directory { return Directory { paths: LinearVec::[Path].new(), tick: 0 }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Directory { paths, tick: _ } = move self;
-        (move paths).dispose();
-    }
     fn find(self, key: u64) -> Option[usize] {
         for i in 0usize..self.paths.len() { if self.paths.at[i].key == key { return Some(i); } }
         return None;

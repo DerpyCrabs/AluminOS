@@ -21,20 +21,16 @@ pub struct Header {
 }
 pub fn merge(flags: u32, state: u32) -> u32 { return (flags & 0xffffffec) | state; }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct WaveHeader {
     key: u64, limit: u32, state: u32, ticket: u64, payload: Vec[u8], offset: usize,
-}
-impl WaveHeader {
-    pub fn dispose(own self) can(Alloc) {
-        let WaveHeader { key: _, limit: _, state: _, ticket: _, payload, offset: _ } = move self;
-        (move payload).dispose();
-    }
 }
 const IDLE: u32 = 0;
 const QUEUED: u32 = 1;
 const FLAGS: u32 = 2;
 const CALLBACK: u32 = 3;
 const FINISHED: u32 = 4;
+@derive(std.core.dispose.Dispose)
 pub linear struct Queue {
     entries: LinearVec[WaveHeader], order: Vec[usize], serial: u64,
     pub writing: u64, pub volume: u32, pub target: Notice, pub delivery: Notice, owner: u64,
@@ -43,10 +39,6 @@ impl Queue {
     pub fn new(target: Notice) -> Queue {
         return Queue { entries: LinearVec::[WaveHeader].new(), order: Vec::[usize].new(), serial: 0,
             writing: 0, volume: u32.MAX, target: target, delivery: Notice { ..default }, owner: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Queue { entries, order, serial: _, writing: _, volume: _, target: _, delivery: _, owner: _ } = move self;
-        (move entries).dispose(); (move order).dispose();
     }
     pub fn active(self) -> bool { return !self.order.is_empty(); }
     pub fn busy(self) -> bool {

@@ -100,15 +100,11 @@ pub fn encode(inout buf: StrBuf, s: Slice[u8], wide: bool) can(Alloc) {
     if wide { buf.write_byte(0); }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Value {
     pub name: StrBuf, pub kind: u32, pub tag: u8, pub data: StrBuf,
 }
 impl Value {
-    pub fn dispose(own self) can(Alloc) {
-        let Value { name, kind: _, tag: _, data } = move self;
-        (move name).dispose();
-        (move data).dispose();
-    }
     pub fn new(name: Slice[u8], kind: u32, data: Slice[u8], wide: bool) -> Result[Value, u32] can(Alloc) {
         var buf = StrBuf.new();
         errdefer (move buf).dispose();

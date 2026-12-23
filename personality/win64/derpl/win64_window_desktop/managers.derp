@@ -5,22 +5,14 @@ import windows.{ Info, MESSAGE, DESKTOP };
 import geometry.{ Point };
 import queue.{ Msg, Filter };
 
+@derive(std.core.dispose.Dispose)
 linear struct Manager { id: u64, desktop: Desktop }
-impl Manager {
-    pub fn dispose(own self) can(Alloc) {
-        let Manager { id: _, desktop } = move self;
-        (move desktop).dispose();
-    }
-}
 
+@derive(std.core.dispose.Dispose)
 linear struct Managers { next: u64, entries: LinearVec[Manager] }
 
 impl Managers {
     fn new() -> Managers { return Managers { next: 1, entries: LinearVec::[Manager].new() }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Managers { next: _, entries } = move self;
-        (move entries).dispose();
-    }
     fn find(self, id: u64) -> Option[usize] {
         for i in 0usize..self.entries.len() {
             if self.entries.at[i].id == id { return Some(i); }

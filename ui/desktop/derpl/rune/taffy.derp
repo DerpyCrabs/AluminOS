@@ -37,12 +37,10 @@ pub struct LayoutNode {
 }
 
 struct Definition { parent: usize, columns: bool, track: Track }
+@derive(std.core.dispose.Dispose)
 pub linear struct LayoutTree { pub nodes: Vec[LayoutNode], tracks: Vec[Definition] }
 impl LayoutTree {
     pub fn new() -> LayoutTree { return LayoutTree { nodes: Vec::[LayoutNode].new(), tracks: Vec::[Definition].new() }; }
-    pub fn dispose(own self) can(Alloc) { let LayoutTree { nodes, tracks } = move self;
-        (move nodes).dispose();
-        (move tracks).dispose(); }
     pub fn add(inout self, parent: usize, s: ResolvedStyle) -> Result[usize, MemErr] can(Alloc) {
         let i = self.nodes.len();
         ensure((i == 0usize && parent == 0usize) || parent < i, MemErr.Limit);

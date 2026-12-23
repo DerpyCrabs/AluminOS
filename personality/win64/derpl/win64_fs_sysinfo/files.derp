@@ -74,37 +74,21 @@ pub fn file_info(path: Slice[u8], m: WfsMeta, class: u32) -> Result[StrBuf, u32]
 }
 pub linear struct RangeLock { handle: u64, start: u64, len: u64, exclusive: bool }
 impl RangeLock {
-    pub fn dispose(own self) { let RangeLock { handle: _, start: _, len: _, exclusive: _ } = move self; }
+    pub fn dispose(own self) { let RangeLock { .. } = move self; }
 }
 pub linear struct FileHandle { pid: u32, h: u64, rights: u32, flags: u32, pending_delete: bool, cache: u64 }
 impl FileHandle {
     pub fn dispose(own self) {
-        let FileHandle { pid: _, h: _, rights: _, flags: _, pending_delete: _, cache: _ } = move self;
+        let FileHandle { .. } = move self;
     }
 }
 struct Pending { id: u64, h: u64, offset: u64, len: u64, explicit: bool, write: bool }
+@derive(std.core.dispose.Dispose)
 linear struct Description {
     path: StrBuf, key: StrBuf, meta: WfsMeta, offset: u64, share: u32, used: u32, temporary: bool, delete: bool,
     aliases: LinearVec[FileHandle], locks: LinearVec[RangeLock], data: StrBuf, pending: Option[Pending],
 }
 impl Description {
-    pub fn dispose(own self) can(Alloc) {
-        let Description {
-            path, key,
-            meta: _,
-            offset: _,
-            share: _,
-            used: _,
-            temporary: _,
-            delete: _, aliases, locks, data,
-            pending: _
-        } = move self;
-        (move path).dispose();
-        (move key).dispose();
-        (move aliases).dispose();
-        (move locks).dispose();
-        (move data).dispose();
-    }
     fn release(inout self, h: u64) can(Alloc) {
         var i = self.locks.len();
         while i != 0 {
@@ -129,12 +113,9 @@ impl Description {
 }
 pub struct Index { pub file: usize, pub alias: usize }
 struct Link { pid: u32, h: u64, idx: Index }
+@derive(std.core.dispose.Dispose)
 linear struct Shard { links: Vec[Link] }
 impl Shard {
-    pub fn dispose(own self) can(Alloc) {
-        let Shard { links } = move self;
-        (move links).dispose();
-    }
     fn slot(self, h: u64) -> Option[usize] {
         let links = self.links.as_slice();
         for j in 0usize..links.len() { if links[j].h == h { return Some(j); } }
@@ -142,15 +123,11 @@ impl Shard {
     }
 }
 fn shard(h: u64) -> usize { return ((h >> 2) & 63) as usize; }
+@derive(std.core.dispose.Dispose)
 pub linear struct Files { shards: LinearVec[Shard], list: LinearVec[Description], next: u64, ticket: u64 }
 impl Files {
     pub fn new() -> Files {
         return Files { shards: LinearVec::[Shard].new(), list: LinearVec::[Description].new(), next: 0x10000000, ticket: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Files { list, shards, next: _, ticket: _ } = move self;
-        (move shards).dispose();
-        (move list).dispose();
     }
     fn bind(inout self, pid: u32, h: u64, idx: Index) -> Result[(), u32] can(Alloc) {
         let k = shard(h);

@@ -6,14 +6,10 @@ import overlap.{ status, error_of };
 import data.{ deadline };
 import names.{ Directory };
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Registry { pub w: World, pub names: Directory }
 impl Registry {
     pub fn new() -> Registry { return Registry { w: World.new(), names: Directory.new() }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Registry { w, names } = move self;
-        (move w).dispose();
-        (move names).dispose();
-    }
 }
 pub fn configure(inout t: Registry, input: WwsAdapter, online: bool) -> WwsResult {
     var a = input;

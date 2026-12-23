@@ -74,6 +74,7 @@ pub fn relocate(img: LevmImage, base: u64) -> LevmRuntime {
 fn cstr(s: Slice[u8]) -> Slice[u8] {
     return match slice_find_byte(s, 0) { Some(i) => s[..i], None => s };
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct LoadPlan { img: LevmImage, loads: Vec[LevmSegment] }
 impl LoadPlan {
     fn scan(inout self, b: Slice[u8], full: u64, table_end: u64, check_tls: bool) -> Result[(), i64] can(Alloc) {
@@ -163,7 +164,7 @@ impl LoadPlan {
         try plan.scan(b, full, off + n, check_tls) else |e| { (move plan).dispose(); return Err(e); };
         return Ok(move plan);
     }
-    pub fn finish(own self, inout img: LevmImage, dst: *mut LevmSegment, cap: usize) -> i64 can(Alloc) {
+    pub fn finish(own self, inout img: LevmImage, dst: *mut LevmSegment, cap: usize) -> i64 can(RawPtr, Alloc) {
         let LoadPlan { img: info, loads } = move self;
         defer (move loads).dispose();
         img = info;
@@ -172,10 +173,6 @@ impl LoadPlan {
         let out = trust(RawPtr) { mut_slice_from_raw(dst, info.count) };
         for i in 0usize..info.count { out[i] = loads.at[i]; }
         return 0;
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let LoadPlan { img: _, loads } = move self;
-        (move loads).dispose();
     }
 }
 

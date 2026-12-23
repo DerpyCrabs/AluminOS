@@ -18,16 +18,13 @@ fn lcd_sample(mask: Slice[u8], offset: usize, stride: usize, column: usize, phas
     let c = (column as i32) - 3 - phase;
     return (sample(mask, offset, stride, c - 1) + sample(mask, offset, stride, c) + sample(mask, offset, stride, c + 1) + 1) / 3;
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Analysis {
     placed: Vec[Placed], coverage: Vec[u8], pub bounds: Rect, pub kind: u32, mono: bool,
 }
 impl Analysis {
     pub fn new() -> Analysis {
         return Analysis { placed: Vec::[Placed].new(), coverage: Vec::[u8].new(), bounds: Rect { ..default }, kind: 0, mono: false };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Analysis { placed, coverage, bounds: _, kind: _, mono: _ } = move self;
-        (move placed).dispose(); (move coverage).dispose();
     }
     pub fn init(inout self, run: Origin, ppd: f32, xf: Matrix, mode: u32, aa: u32, glyphs: Slice[Sample], mask: Slice[u8]) -> i32 can(Alloc) {
         if !(ppd > 0.0) || mode > 7 || aa > 1 || glyphs.len() == 0 || glyphs.len() > 4096 { return INVALID; }

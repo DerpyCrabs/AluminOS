@@ -106,7 +106,7 @@ pub fn clear_pending(id: usize) can(Alloc, LockLevel <= 1) {
             (move links).dispose();
             for i in 0usize..nodes.len() { nodes.at[i].name.release(); }
             (move nodes).dispose();
-            free_typed::[Namespace](p);
+            trust(RawPtr) { free_typed::[Namespace](p); }
             g.set(0);
             return true;
         });

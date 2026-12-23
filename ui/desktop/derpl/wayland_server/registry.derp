@@ -27,7 +27,7 @@ pub fn locked[T](failure: T, f: inout scoped fn(inout LinearVec[Server]) -> T ca
             if trust(RawPtr) { (*p).is_empty() } {
                 let owners = trust(RawPtr) { move *p };
                 address = 0;
-                free_typed::[LinearVec[Server]](p);
+                trust(RawPtr) { free_typed::[LinearVec[Server]](p); }
                 (move owners).dispose();
             }
             return result;

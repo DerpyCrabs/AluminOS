@@ -162,7 +162,7 @@ fn consume(own m: DmaMappingLease, owner: u64, reset: bool, range: Range) -> Dra
 requires(m.owner == owner && m.phase != Phase.Invalidate)
 requires(m.phase != Phase.Device || (reset && m.direction == Direction.ToDevice))
 ensures(result.base == range.base && result.end == range.end && !result.needs_invalidate) {
-    let DmaMappingLease { owner: _, tag, direction: _, phase: _ } = move m;
+    let DmaMappingLease { tag, .. } = move m;
     return Drain { tag: tag, base: range.base, end: range.end, needs_invalidate: false };
 }
 

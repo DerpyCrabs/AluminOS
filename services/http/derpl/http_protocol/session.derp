@@ -75,6 +75,7 @@ fn target(address: u32, inout buf: StrBuf) can(Alloc) {
         buf.write_u64(((address >> ((3u32 - i) * 8u32)) & 255) as u64);
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Session {
     wire: StrBuf, offset: usize, offered: usize, persistent: bool, head: bool,
     id: usize, stream: usize, phase: u32, initial: u32, due: usize, polls: u32,
@@ -84,14 +85,6 @@ pub linear struct Session {
     peer_dns: bool, service: u16, authority: StrBuf, connect: StrBuf, reply: StrBuf, established: bool,
 }
 impl Session {
-    pub fn dispose(own self) can(Alloc) {
-        let Session { wire, offset: _, offered: _, persistent: _, head: _, id: _, stream: _, phase: _, initial: _, due: _, polls: _, paused: _, policy: _, secure: _, handshaking: _, activated: _, replay: _, sent: _, started: _, retried: _, progress: _, address: _, alternatives, next: _, peer: _, peer_address: _, peer_dns: _, service: _, authority, connect, reply, established: _ } = move self;
-        (move wire).dispose();
-        (move alternatives).dispose();
-        (move authority).dispose();
-        (move connect).dispose();
-        (move reply).dispose();
-    }
     fn new(id: usize, a: Admission, name: Slice[u8], authority: Slice[u8], method: Slice[u8], proxy: Slice[u8], path: Slice[u8], fields: Slice[Field], data: Slice[u8], body: Slice[u8]) -> Result[Session, u32] can(Alloc) {
         let policy = (a.flags & 2) != 0;
         let secure = (a.flags & 4) != 0;
@@ -282,15 +275,11 @@ impl Session {
 
 // An idle socket belongs to the same manager and caller security partition.
 // Proxy tunnels require a separate origin binding and are never cached.
+@derive(std.core.dispose.Dispose)
 linear struct Idle {
     token: usize, partition: usize, address: u32, service: u16, secure: bool, authority: StrBuf,
 }
-impl Idle {
-    pub fn dispose(own self) can(Alloc) {
-        let Idle { token: _, partition: _, address: _, service: _, secure: _, authority } = move self;
-        (move authority).dispose();
-    }
-}
+@derive(std.core.dispose.Dispose)
 pub linear struct Manager {
     idle: LinearVec[Idle],
     sessions: LinearVec[Session], waiting: LinearVec[Session], clock: usize, next: usize, bounded: bool,
@@ -300,13 +289,6 @@ impl Manager {
     pub fn new(bounded: bool) -> Manager {
         return Manager { idle: LinearVec::[Idle].new(), sessions: LinearVec::[Session].new(), waiting: LinearVec::[Session].new(), clock: 0,
             next: 1, bounded: bounded, notices: Vec::[Reply].new(), first: 0 };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Manager { idle, sessions, waiting, clock: _, next: _, bounded: _, notices, first: _ } = move self;
-        (move idle).dispose();
-        (move sessions).dispose();
-        (move waiting).dispose();
-        (move notices).dispose();
     }
     pub fn stream_flags(self, id: usize) -> u32 {
         for i in 0usize..self.sessions.len() {

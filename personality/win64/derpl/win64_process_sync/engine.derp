@@ -122,37 +122,16 @@ impl Registration {
     }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Name { id: u64, bytes: Vec[u8] }
 
-impl Name {
-
-    pub fn dispose(own self) can(Alloc) {
-        let Name { id: _, bytes } = move self;
-        (move bytes).dispose();
-    }
-}
-
+@derive(std.core.dispose.Dispose)
 pub linear struct Property { pid: u32, kind: u32, key: Vec[u8], data: Vec[u8] }
 
-impl Property {
-
-    pub fn dispose(own self) can(Alloc) {
-        let Property { pid: _, kind: _, key, data } = move self;
-        (move key).dispose();
-        (move data).dispose();
-    }
-}
-
+@derive(std.core.dispose.Dispose)
 pub linear struct Row { id: u64, pid: u32, parent: u32, threads: u32, path: Vec[u8] }
 
-impl Row {
-
-    pub fn dispose(own self) can(Alloc) {
-        let Row { id: _, pid: _, parent: _, threads: _, path } = move self;
-        (move path).dispose();
-    }
-}
-
+@derive(std.core.dispose.Dispose)
 pub linear struct Session {
     foreign: Vec[Alias],
     completed: Vec[Completed],
@@ -241,41 +220,6 @@ impl Session {
             release_epoch: 1,
             flushed: 0,
         };
-    }
-
-    pub fn dispose(own self) can(Alloc) {
-        let Session {
-            foreign, completed, extents, processes, threads, aliases, objects, names, gaps, waits, registrations, locks,
-            workers, jobs, members, charges, packets, pipes, requests, views, rows, metadata, timers, images, cpus, slices,
-            sequence: _, next_job: _, next_cq: _, next_process: _, next_pipe: _, next_sync: _, next_snapshot: _,
-            next_callback: _, next_task: _, primary: _, next_tid: _, next_pid: _, release_epoch: _, flushed: _
-        } = move self;
-        (move foreign).dispose();
-        (move completed).dispose();
-        (move extents).dispose();
-        (move processes).dispose();
-        (move threads).dispose();
-        (move aliases).dispose();
-        (move objects).dispose();
-        (move names).dispose();
-        (move gaps).dispose();
-        (move waits).dispose();
-        (move registrations).dispose();
-        (move locks).dispose();
-        (move workers).dispose();
-        (move jobs).dispose();
-        (move members).dispose();
-        (move charges).dispose();
-        (move packets).dispose();
-        (move pipes).dispose();
-        (move requests).dispose();
-        (move views).dispose();
-        (move rows).dispose();
-        (move metadata).dispose();
-        (move timers).dispose();
-        (move images).dispose();
-        (move cpus).dispose();
-        (move slices).dispose();
     }
 
     pub fn counters(self) -> Serials {

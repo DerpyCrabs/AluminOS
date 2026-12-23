@@ -58,7 +58,7 @@ fn shrink(inout t: Tree) can(Alloc) {
         if bits == 0 { t.root = 0; t.shift = 0; }
         else if bits == 1 && t.shift > 0 { t.root = trust(RawPtr) { (*p).slots[0] as usize }; t.shift -= 6; }
         else { break; }
-        free_typed::[Node](p);
+        trust(RawPtr) { free_typed::[Node](p); }
     }
 }
 // New branches become visible only after the leaf is initialized.
@@ -129,7 +129,7 @@ fn visit(p: *mut Node, base: u64, shift: u32, inout scan: Scan, each: inout scop
             let child = node(v as usize);
             visit(child, index, shift - 6, inout scan, each);
             if !scan.remove || trust(RawPtr) { (*child).bits } != 0 { continue; }
-            free_typed::[Node](child);
+            trust(RawPtr) { free_typed::[Node](child); }
         }
         trust(RawPtr) {
             (*p).bits &= ~(1u64 << i);
@@ -139,7 +139,7 @@ fn visit(p: *mut Node, base: u64, shift: u32, inout scan: Scan, each: inout scop
 }
 // Inclusive endpoints. A bounded drain removes only the returned prefix.
 // A null output with zero capacity counts or discards the entire range.
-pub fn range(id: usize, first: u64, last: u64, out: *mut Pair, cap: usize, remove: bool) -> usize can(Alloc) {
+pub fn range(id: usize, first: u64, last: u64, out: *mut Pair, cap: usize, remove: bool) -> usize can(RawPtr, Alloc) {
     if id == 0 || first > last || !fits::[Pair](out as usize, cap) { return 0; }
     let p = tree(id);
     var scan = Scan { first: first, last: last, cap: if out as usize == 0 { usize.MAX } else { cap }, remove: remove, ..default };
@@ -162,7 +162,7 @@ pub fn for_each_mut(id: usize, each: inout scoped fn(u64, inout u64)) can(Alloc)
     var scan = Scan { first: 0, last: u64.MAX, cap: usize.MAX, remove: false, ..default };
     visit(node(t.root), 0, t.shift, inout scan, each);
 }
-pub fn evict_by(id: usize, out: *mut Pair, key: inout scoped fn(u64) -> u64) -> bool can(Alloc) {
+pub fn evict_by(id: usize, out: *mut Pair, key: inout scoped fn(u64) -> u64) -> bool can(RawPtr, Alloc) {
     if !fits::[Pair](out as usize, 1) { return false; }
     var found = false;
     var lowest = 0u64;
@@ -173,9 +173,13 @@ pub fn evict_by(id: usize, out: *mut Pair, key: inout scoped fn(u64) -> u64) -> 
         });
     return found && range(id, victim, victim, out, 1, true) == 1;
 }
-pub fn evict(id: usize, out: *mut Pair) -> bool can(Alloc) {
+pub fn evict(id: usize, out: *mut Pair) -> bool can(RawPtr, Alloc) {
     return evict_by(id, out, |v| { return v; });
 }
 pub fn destroy_tree(id: usize) can(Alloc) {
-    if id != 0 { let _ = range(id, 0, u64.MAX, null_mut::[Pair](), 0, true); free_typed::[Tree](tree(id)); }
+    if id == 0 { return; }
+    trust(RawPtr) {
+        let _ = range(id, 0, u64.MAX, null_mut::[Pair](), 0, true);
+        free_typed::[Tree](tree(id));
+    }
 }

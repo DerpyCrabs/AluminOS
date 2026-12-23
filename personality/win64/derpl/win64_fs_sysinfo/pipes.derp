@@ -2,13 +2,9 @@ import std.alloc.vec.{ LinearVec, Vec };
 import std.alloc.str.{ StrBuf };
 import wire.{ WfsOutput, WfsResult, ok, fail };
 struct End { pid: u32, h: u64 }
+@derive(std.core.dispose.Dispose)
 linear struct Pipe { id: u64, ends: Vec[End], data: StrBuf, start: usize }
 impl Pipe {
-    pub fn dispose(own self) can(Alloc) {
-        let Pipe { id: _, ends, data, start: _ } = move self;
-        (move ends).dispose();
-        (move data).dispose();
-    }
     fn end(self, pid: u32, h: u64) -> Option[usize] {
         let ends = self.ends.as_slice();
         for i in 0usize..ends.len() {
@@ -54,13 +50,10 @@ impl Pipe {
         return ok(data.len() as u64);
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Pipes { list: LinearVec[Pipe], next: u64 }
 impl Pipes {
     pub fn new() -> Pipes { return Pipes { list: LinearVec::[Pipe].new(), next: 0x43000000 }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Pipes { list, next: _ } = move self;
-        (move list).dispose();
-    }
     pub fn create(inout self, pid: u32) -> WfsResult can(Alloc) {
         let h = self.next;
         if h >= 0x44000000 { return fail(8); }
