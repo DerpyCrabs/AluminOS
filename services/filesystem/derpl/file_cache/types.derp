@@ -38,47 +38,72 @@ pub fn fits[T](p: usize, n: usize) -> bool {
     return n == 0 || (p != 0 && p % align_of::[T]() == 0 && n <= (isize.MAX as usize) / size && n <= (usize.MAX - p) / size);
 }
 pub fn ptr(p: usize) -> *mut u8 can(RawPtr) { return p as *mut u8; }
-pub fn copy(dst: usize, src: usize, n: usize) {
-    if n > 0 { trust(RawPtr) { copy_bytes(ptr(dst), ptr(src) as *u8, n); } }
+pub fn copy(dst: usize, src: usize, n: usize) can(RawPtr) {
+    if n > 0 && dst != 0 && src != 0 { copy_bytes(ptr(dst), ptr(src) as *u8, n); }
 }
 
 // Ordered tables own their storage. Only the locked shard may grow or
 // compact them. Rows contain stable handles and never self-references.
-pub struct Rows[T] { pub base: usize = 0, pub len: usize = 0, cap: usize = 0 }
+pub struct Rows[T] { base: usize = 0, pub len: usize = 0, cap: usize = 0 }
 impl[T] Rows[T] {
     pub fn empty() -> Rows[T] { return Rows { ..default }; }
-    pub fn at(self, i: usize) -> *mut T { return trust(RawPtr) { ptr_add(self.base as *mut T, i) }; }
-    pub fn get(self, i: usize) -> T { return trust(RawPtr) { *self.at(i) }; }
+    pub fn at(self, i: usize) -> *mut T {
+        if self.base == 0 || self.len > self.cap || i >= self.len { return null_mut::[T](); }
+        return trust(RawPtr) { ptr_add(self.base as *mut T, i) };
+    }
+    pub fn get(self, i: usize) -> T {
+        let p = self.at(i);
+        if ptr_is_null(p) {
+            let sentinel = [0u8; 1];
+            var idx = 1usize;
+            let _ = sentinel[idx];
+        }
+        return trust(RawPtr) { *p };
+    }
     pub fn reserve(inout self, n: usize) -> bool can(Alloc) {
-        if n <= self.cap { return true; }
+        if n <= self.cap && (n == 0 || self.base != 0) { return true; }
         let cap = max(n, max(4usize, saturating_add(self.cap, self.cap / 2)));
+        let elem = size_of::[T]();
+        if elem > 0 && cap > (isize.MAX as usize) / elem { return false; }
         let p = alloc_typed::[T](cap);
         if p as usize == 0 { return false; }
-        copy(p as usize, self.base, self.len * size_of::[T]());
+        if self.base != 0 && self.len > 0 && self.len <= self.cap {
+            trust(RawPtr) { copy(p as usize, self.base, self.len * elem); }
+        }
         self.release_storage();
         self.base = p as usize;
         self.cap = cap;
         return true;
     }
-    pub fn release_storage(self) can(Alloc) { trust(RawPtr) { free_typed::[T](self.base as *mut T); } }
+    pub fn release_storage(self) can(Alloc) {
+        if self.base != 0 { trust(RawPtr) { free_typed::[T](self.base as *mut T); } }
+    }
+    fn slot_ptr(self, idx: usize) -> *mut T can(RawPtr) {
+        return ptr_add(self.base as *mut T, idx);
+    }
     // Capacity is reserved before changing ownership of any row.
     pub fn insert(inout self, i: usize, item: T) {
+        if self.base == 0 || self.len >= self.cap || i > self.len { return; }
         trust(RawPtr) {
-            if i < self.len { move_bytes(self.at(i + 1) as *mut u8, self.at(i) as *u8, (self.len - i) * size_of::[T]()); }
-            copy_bytes(self.at(i) as *mut u8, raw_ptr(item) as *u8, size_of::[T]());
+            if i < self.len { move_bytes(self.slot_ptr(i + 1) as *mut u8, self.slot_ptr(i) as *u8, (self.len - i) * size_of::[T]()); }
+            copy_bytes(self.slot_ptr(i) as *mut u8, raw_ptr(item) as *u8, size_of::[T]());
         }
         self.len += 1;
     }
     pub fn erase(inout self, i: usize, n: usize) {
+        if n == 0 { return; }
+        if self.base == 0 || self.len > self.cap || i > self.len || n > self.len - i { return; }
         if i + n < self.len {
-            trust(RawPtr) { move_bytes(self.at(i) as *mut u8, self.at(i + n) as *u8, (self.len - i - n) * size_of::[T]()); }
+            trust(RawPtr) {
+                move_bytes(self.at(i) as *mut u8, self.at(i + n) as *u8, (self.len - i - n) * size_of::[T]());
+            }
         }
         self.len -= n;
     }
 }
-pub fn zero_bytes(dst: usize, n: usize) {
-    if n != 0 {
-        let bytes = trust(RawPtr) { mut_slice_from_raw(ptr(dst), n) };
+pub fn zero_bytes(dst: usize, n: usize) can(RawPtr) {
+    if n != 0 && dst != 0 {
+        let bytes = mut_slice_from_raw(ptr(dst), n);
         for i in 0usize..n { bytes[i] = 0; }
     }
 }

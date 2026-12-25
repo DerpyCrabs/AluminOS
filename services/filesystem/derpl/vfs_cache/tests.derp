@@ -1,6 +1,6 @@
 import c_abi.{ vc_new, vc_new_kernel, vc_destroy, vc_reset, vc_counter, vc_count, vc_bump, vc_shard, vc_seq, vc_stats, vc_dput, vc_dget, vc_iput, vc_iget, vc_update, vc_invalidate, vc_invalidate_mount, vc_dir_put, vc_dir_get, vc_dir_edit, vc_snapshot_new, vc_snapshot_len, vc_snapshot_page, vc_snapshot_drop, vc_resolve, vc_prepare, vc_mutate, vc_live, vc_pending_change, vc_pending_meta, vc_pending_handle, vc_pending_lookup, vc_pending_children, vc_pending_list, vc_pending_oldest, vc_begin, vc_finish, vc_cached_prefix, vc_fast_get, vc_fast_put, vc_xa_new, vc_xa_shape, vc_xa_put, vc_xa_get, vc_xa_remove, vc_xa_range, vc_xa_evict, vc_xa_destroy };
 import types.{ Metadata, Timestamp, blank, Bytes, empty, positive, Dentry, Entry, DIRECTORY, REGULAR, SYMLINK, POSITIVE, NEGATIVE, MISS, DENIED, NOT_DIRECTORY, VIRTUAL };
-import owner.{ Config, NS, IC, TREE, WB, BYTES, NODES };
+import owner.{ Config, NS, IC, TREE, WB, BYTES, NODES, config, counter, seq, bump, total };
 import fast.{ Path, FastStat };
 import namespace.{ Mutation, CREATE, REMOVE, RENAME, CHMOD };
 import pending.{ Request, COMMIT, ABORT, DISCARD, STEP, WAIT, GONE, ALREADY, EXISTS, ACCESS, INVALID, BUSY, NOT_EMPTY, BACKEND, FULL };
@@ -399,4 +399,13 @@ fn ancestor_resume_and_followed_prefix() can(RawPtr, Alloc, Panic, LockLevel <= 
     assert(vc_dput(c, 1, 2, bytes("link"), symlink, 1));
     assert(vc_resolve(c, path("/link/b/g"), false, false).status == POSITIVE);
     assert(!vc_cached_prefix(c, path("/link/b")));
+}
+@test
+fn owner_rejects_null_unaligned_and_oob_handles() can(RawPtr, Alloc, Panic, LockLevel <= 1) {
+    let c = cache(); defer vc_destroy(c);
+    assert(!config(0).kernel && !config(3).kernel);
+    assert(counter(0, 0) == 0 && counter(3, 0) == 0 && counter(c as usize, 99) == 0);
+    assert(seq(0, 0) == 0 && seq(3, 0) == 0 && seq(c as usize, 999) == 0);
+    assert(bump(0, 1) == 0 && bump(3, 1) == 0);
+    assert(total(0, 0) == 0 && total(3, 0) == 0 && total(c as usize, 99) == 0);
 }

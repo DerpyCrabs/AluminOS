@@ -210,6 +210,24 @@ allow = []
         self.put('HACKS.md', 'not a machine readable ledger')
         self.rejects('policy configuration')
 
+    def test_derpl_trust_budget(self):
+        self.put('kernel/derpl/demo/lib.derp', 'fn ok() -> usize { return 1; }\n')
+        self.put('kernel/derpl/demo/tests.derp', 'fn t() { trust(RawPtr) {} }\n')
+        self.put('kernel/derpl/demo/compile_fail/bad.derp', 'fn bad() { trust(RawPtr) {} }\n')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.put('kernel/derpl/demo/lib.derp', '// trust(RawPtr)\nfn ok() { let s = "trust(Ffi)"; }\n')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.put('kernel/derpl/demo/lib.derp', 'fn ok() { trust(RawPtr) {} }\n')
+        self.rejects('DerpL trust budget exceeded: 1 > 0')
+        p = self.root / 'unsafe_budget.toml'
+        p.write_text(p.read_text() + '\n[derpl_trust]\n"kernel/derpl/demo/lib.derp" = 1\n')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (self.root / 'kernel/derpl/demo/lib.derp').unlink()
+        self.rejects('stale DerpL trust budget entry')
+
 
 
 class Ext4PolicyTests(unittest.TestCase):
@@ -228,9 +246,14 @@ class Ext4PolicyTests(unittest.TestCase):
         layers = [layer for layer in policy['layer'] if layer['path'] in (*paths, 'kernel')]
         self.put('arch/layers.toml', 'version=1\ncurrent_milestone="M0"\nhost_paths=[]\n' +
                  ''.join('[[layer]]\npath=' + json.dumps(layer['path']) + '\nallow=' + json.dumps(layer['allow']) + '\n' for layer in layers))
-        budget = tomllib.loads((repository / 'unsafe_budget.toml').read_text())['budget']
+        budget_data = tomllib.loads((repository / 'unsafe_budget.toml').read_text())
+        budget = budget_data['budget']
+        derpl_trust = budget_data.get('derpl_trust', {})
         self.put('unsafe_budget.toml', 'version=1\n[budget]\n"kernel/src/lib.rs"=0\n' +
                  ''.join(json.dumps(path) + '=' + str(limit) + '\n' for path, limit in budget.items()
+                         if any(path.startswith(prefix + '/') for prefix in paths)) +
+                 '\n[derpl_trust]\n' +
+                 ''.join(json.dumps(path) + '=' + str(limit) + '\n' for path, limit in derpl_trust.items()
                          if any(path.startswith(prefix + '/') for prefix in paths)))
         self.put('kernel/Cargo.toml', '[package]\nname="kernel"\nversion="0.1.0"\n[dependencies]\nport={path="../services/ext4"}\n')
 

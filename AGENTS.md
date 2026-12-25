@@ -23,6 +23,8 @@
   `scripts/remote.sh system-check --machine mind` for full system validation.
   The default unsafe budget for an unlisted Rust source file is zero. Only
   `.rs` files with a positive unsafe count need entries in `unsafe_budget.toml`.
+- For DerpL modules, query stdlib/SDK signatures with `derp guide api <query>`
+  and module/type metadata with `derp inspect` before guessing APIs.
 
 - Implement regression tests for changed behavior and verify the requested
   outcome. Logs and screenshots are supporting artifacts, not substitutes for

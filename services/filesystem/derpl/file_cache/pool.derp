@@ -95,7 +95,7 @@ pub fn heap(id: usize, size: usize) -> usize can(Alloc) {
     trust(RawPtr) { *p = Buffer { home: id, refs: AtomicU64.new(1), frame: Frame { data: raw as usize, bytes: size, ..default }, pages: false, ..default }; }
     return p as usize;
 }
-pub fn copied(id: usize, src: usize, n: usize) -> usize can(Alloc) {
+pub fn copied(id: usize, src: usize, n: usize) -> usize can(RawPtr, Alloc) {
     let b = heap(id, n);
     if b != 0 { copy(data(b), src, n); }
     return b;

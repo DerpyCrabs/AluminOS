@@ -18,6 +18,17 @@ ARCH_RE = re.compile(r'\b(target_arch|target_os|target_env|target_vendor|target_
 ASM_RE = re.compile(r'\b(asm|global_asm|naked_asm|__asm__)\b')
 POSIX_RE = re.compile(r'\b(errno|ioctl|fd|fork)\b')
 UNSAFE_RE = re.compile(r'\bunsafe\b')
+TRUST_RE = re.compile(r'\btrust\s*\(')
+
+
+def is_derpl_non_prod(parts, name):
+    return (
+        'compile_fail' in parts
+        or 'tests' in parts
+        or name == 'tests.derp'
+        or name.endswith('_test.derp')
+        or name.endswith('_tests.derp')
+    )
 
 
 def under(path, prefix):
@@ -146,7 +157,11 @@ def check(root):
                      if (pathlib.Path(base) / name).is_file()
                      and (pathlib.Path(base) != root or name not in EXCLUDED_ROOTS))
     files.sort()
+    derpl_trust_budget = budget.get('derpl_trust', {})
+    if not isinstance(derpl_trust_budget, dict):
+        raise ValueError('invalid derpl_trust budget section')
     seen = set()
+    seen_derpl = set()
     for file in files:
         rel = file.relative_to(root).as_posix()
         vendor = any(under(rel, v['path']) for v in vendors)
@@ -198,6 +213,15 @@ def check(root):
                             errors.append(
                                 f'{rel}:{idx + 1}: cached homes().current() binding `{var}` reused across wait/yield loop'
                             )
+        if file.suffix == '.derp' and not is_derpl_non_prod(file.relative_to(root).parts, file.name):
+            seen_derpl.add(rel)
+            code = code_only(file.read_text())
+            count = len(TRUST_RE.findall(code))
+            limit = derpl_trust_budget.get(rel, 0)
+            if type(limit) is not int or limit < 0:
+                raise ValueError(f'{rel}: invalid DerpL trust budget')
+            if count > limit:
+                errors.append(f'{rel}: DerpL trust budget exceeded: {count} > {limit}')
         if file.name == 'Cargo.toml':
             manifest = tomllib.loads(file.read_text())
             if 'package' not in manifest:
@@ -228,6 +252,8 @@ def check(root):
                     errors.append(f'{rel}: forbidden layer dependency {dep}')
     for stale in budget['budget'].keys() - seen:
         errors.append(f'{stale}: stale unsafe budget entry')
+    for stale in derpl_trust_budget.keys() - seen_derpl:
+        errors.append(f'{stale}: stale DerpL trust budget entry')
     return errors
 
 

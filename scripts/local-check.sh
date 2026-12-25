@@ -154,7 +154,6 @@ check_bridge_abi() {
             audio_mixer|intel_display_ctrl|intel_gpu_exec|nvidia_gpu_ctrl)
                 "$derp" build "$rel" --lib --release --no-alloc \
                     --target-dir "$dir/$name" -o "$dir/lib$name.a"
-                objcopy --localize-symbol=dl_cli_argc --localize-symbol=dl_cli_argv "$dir/lib$name.a"
                 ;;
         esac
     done <<< "$entries"
@@ -245,17 +244,30 @@ for name in ("win64_pe_loader", "win64_vm_memory", "win64_process_sync", "win64_
 for rel in ("rune_deps/input", "rune_deps/unicode", "rune_deps/image", "rune_deps/svg", "rune"):
     print(f"{pathlib.Path(rel).name}\tui/desktop/derpl/{rel}\tdependency")
 ')
-    local pids=() logs=() names=() rels=() mod rel mode
+    local max_jobs="${LOCAL_DERPL_JOBS:-8}"
+    if [[ ! "$max_jobs" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Invalid LOCAL_DERPL_JOBS: $max_jobs" >&2
+        return 2
+    fi
+    local logs=() statuses=() names=() rels=() mod rel mode
     while IFS=$'\t' read -r mod rel mode; do
         names+=("$mod")
         rels+=("$rel")
         local dir="$root/$rel"
         local out="$root/target/derpl-verify/$mod"
         local log="$out/local-check.log"
+        local status_file="$out/local-check.status"
         mkdir -p "$out"
+        rm -f "$status_file"
         logs+=("$log")
+        statuses+=("$status_file")
+        while (( $(jobs -rp | wc -l) >= max_jobs )); do
+            wait -n || :
+        done
         (
             set -euo pipefail
+            local sub_status_file="$status_file"
+            trap 'printf "%s\n" "$?" > "$sub_status_file"' EXIT
             cd "$dir"
             if [[ "$mode" == no-alloc ]]; then
                 "$derp" fmt --check *.derp
@@ -331,12 +343,13 @@ for path in map(pathlib.Path, fixtures):
 PY
             fi
         ) >"$log" 2>&1 &
-        pids+=("$!")
     done <<< "$entries"
-    local failed=0 i
+    wait || :
+    local failed=0 i rc
     for i in "${!names[@]}"; do
         echo "==> ${rels[$i]}"
-        if ! wait "${pids[$i]}"; then
+        rc=$(cat "${statuses[$i]}" 2>/dev/null || echo 1)
+        if [[ "$rc" != 0 ]]; then
             failed=1
         fi
         cat "${logs[$i]}"

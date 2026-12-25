@@ -1,4 +1,5 @@
 import lib.{ ChunkedSlab, ChunkedVec, LinearChunkedSlab };
+import alloc.{ alloc_zeroed, free_typed };
 import hash.{ ChunkedHashTable };
 import math.{ CHUNK_SIZE, MAX_CHUNKS, chunk_of, slot_of, compose_index, pack_tag, unpack_index, unpack_serial, tag_valid_shape, hash_home, hash_probe, hash_next_cap, hash_should_grow };
 
@@ -155,5 +156,31 @@ fn linear_slot_lifecycle() {
     let third = slab.insert_with(|tag| Token { tag: tag });
     assert(third != 0u64 && third != first && third != second);
     assert(!slab.contains(second));
+    (move slab).dispose();
+}
+
+@align(64)
+struct CacheLine {
+    head: u64 = 0u64,
+    tail: u64 = 0u64,
+}
+
+@test
+fn aligned_alloc_honors_64_byte_alignment() can(RawPtr) {
+    for count in 1usize..5usize {
+        let p = alloc_zeroed::[CacheLine](count);
+        assert(!ptr_is_null(p));
+        assert_eq((p as usize) % 64usize, 0usize);
+        for i in 0usize..count {
+            let elem = *ptr_add(p, i);
+            assert_eq(elem.head, 0u64);
+            assert_eq(elem.tail, 0u64);
+        }
+        free_typed::[CacheLine](p, count);
+    }
+    var slab = ChunkedSlab::[CacheLine].new();
+    let tag = slab.insert(CacheLine { head: 7u64, tail: 11u64 });
+    assert(tag != 0u64);
+    assert(match slab.get(tag) { Some(v) => v.head == 7u64 && v.tail == 11u64, None => false });
     (move slab).dispose();
 }

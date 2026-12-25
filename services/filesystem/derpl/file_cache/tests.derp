@@ -1,6 +1,6 @@
 import owner.{ shard };
 import std.alloc.mem.{ alloc_typed, free_typed };
-import types.{ Key, Size, Generation, Hooks, Frame, ptr, FOLIO, MIB, some_size, zero_bytes };
+import types.{ Key, Size, Generation, Hooks, Frame, Rows, ptr, FOLIO, MIB, some_size, zero_bytes };
 import clean.{ View };
 import ranges.{ Write, IF_KNOWN, APPEND };
 import inode.{ STATE, OVERLAY, TRY_OPEN, EFFECTIVE, SEED, TRUNCATE, TRIM, UNLINK, UNLINK_GEN, DISCARD, NEW_INODE, THROUGH };
@@ -12,7 +12,7 @@ fn acquire(ctx: usize, n: usize, align: usize) -> Frame can(Alloc) {
     let bytes = n * 4096;
     let p = alloc_typed::[u8](bytes);
     if p as usize == 0 { return Frame { ..default }; }
-    zero_bytes(p as usize, bytes);
+    trust(RawPtr) { zero_bytes(p as usize, bytes); }
     return Frame { token: p as usize, data: p as usize, bytes: bytes, phys: (align * 4096) as u64 };
 }
 fn release_frame(ctx: usize, f: Frame) can(Alloc) { trust(RawPtr) { free_typed::[u8](ptr(f.data)); } }
@@ -420,4 +420,25 @@ fn lease_ownership_is_local_to_instance() can(RawPtr, Alloc, Panic, LockLevel <=
     assert(fc_run(b, plan.token, 0).view.len == 0 && fc_run(a, plan.token, 0).view.len == 4);
     assert(fc_finish(a, 0, plan.token, 0, false).done);
     assert(fc_destroy(a) && fc_destroy(b));
+}
+@test
+fn rows_enforces_null_bounds_and_capacity() can(Alloc, Panic) {
+    var rows = Rows::[u64].empty();
+    assert(ptr_is_null(rows.at(0)));
+    rows.insert(0, 42u64);
+    assert(rows.len == 0);
+    rows.erase(0, 1);
+    assert(rows.len == 0);
+    assert(rows.reserve(2));
+    rows.insert(1, 99u64);
+    assert(rows.len == 0);
+    rows.insert(0, 11u64);
+    rows.insert(1, 22u64);
+    assert(rows.len == 2 && rows.get(0) == 11u64 && rows.get(1) == 22u64);
+    assert(!ptr_is_null(rows.at(1)) && ptr_is_null(rows.at(2)));
+    rows.erase(1, 5);
+    assert(rows.len == 2);
+    rows.erase(0, 1);
+    assert(rows.len == 1 && rows.get(0) == 22u64);
+    rows.release_storage();
 }

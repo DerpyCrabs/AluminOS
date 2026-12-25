@@ -168,18 +168,12 @@ fn build_derpl_crate(
             .args(x86.then_some("--no-sse"));
     } else {
         fs::create_dir_all(&cache_dir).expect("create DerpL build directory");
-        build.args(["--target", derp_target, "--emit-c"]);
+        build.args(["--target", derp_target, "--emit-c", "--alloc-prefix", "derp_"]);
     }
     build.arg("--target-dir").arg(&cache_dir).arg("-o").arg(if no_alloc { &archive } else { &source });
     let status = build.status().unwrap_or_else(|e| panic!("invoke DerpL compiler for {name}: {e}"));
     assert!(status.success(), "DerpL build failed for {name}");
     if !no_alloc {
-        let patched = fs::read_to_string(&source)
-            .expect("read emitted DerpL C source")
-            .replace("DL_ASM_SYM(\"aligned_alloc\")", "DL_ASM_SYM(\"derp_aligned_alloc\")")
-            .replace("DL_ASM_SYM(\"realloc\")", "DL_ASM_SYM(\"derp_realloc\")")
-            .replace("DL_ASM_SYM(\"free\")", "DL_ASM_SYM(\"derp_free\")");
-        fs::write(&source, patched).expect("rewrite DerpL allocator symbols");
         let object = cache_dir.join(format!("{name}.o"));
         let status = std::process::Command::new("clang")
             .args(["-std=c23", "-O2", "-ffreestanding"])

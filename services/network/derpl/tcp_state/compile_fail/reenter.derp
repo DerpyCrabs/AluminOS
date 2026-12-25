@@ -3,7 +3,7 @@ import c_abi.{ tcp_open };
 
 static HELD: IrqOrderedMutex[u32, 1] = IrqOrderedMutex::[u32, 1].new(0u32);
 
-// DL4005
+// error: DL4005
 @max_stack(4096)
 fn reenter() -> u64 can(LockLevel <= 1) {
     return HELD.with::[u64](|inout n| tcp_open(1u32, 1u32, 0u32, 0u32, 0u64));

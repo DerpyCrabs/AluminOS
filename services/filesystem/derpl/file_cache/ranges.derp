@@ -55,7 +55,7 @@ pub fn prefix(e: *mut Inode, n: u64) -> bool can(RawPtr) {
     }
     return true;
 }
-fn apply(rows: Rows[Run], offset: u64, dst: usize, n: usize) {
+fn apply(rows: Rows[Run], offset: u64, dst: usize, n: usize) can(RawPtr) {
     let end = saturating_add(offset, n as u64);
     for i in first_overlap(rows, offset)..rows.len {
         let r = rows.get(i);
@@ -65,9 +65,9 @@ fn apply(rows: Rows[Run], offset: u64, dst: usize, n: usize) {
         if hi > lo { copy(dst + ((lo - offset) as usize), data(r.b) + ((lo - r.start) as usize), (hi - lo) as usize); }
     }
 }
-fn overlay(e: *mut Inode, offset: u64, dst: usize, n: usize) {
+fn overlay(e: *mut Inode, offset: u64, dst: usize, n: usize) can(RawPtr) {
     apply(inflight(e), offset, dst, n);
-    apply(trust(RawPtr) { (*e).dirty }, offset, dst, n);
+    apply((*e).dirty, offset, dst, n);
 }
 @repr(C)
 pub struct Read {
@@ -140,7 +140,7 @@ fn large(p: usize, cpu: usize, s: *mut Shard, fallback: usize) -> usize can(Allo
     return heap(p, fallback);
 }
 // Reserve and populate new storage before removing any older dirty bytes.
-fn stage(p: usize, cpu: usize, s: *mut Shard, e: *mut Inode, offset: u64, src: usize, n: usize) -> bool can(Alloc) {
+fn stage(p: usize, cpu: usize, s: *mut Shard, e: *mut Inode, offset: u64, src: usize, n: usize) -> bool can(RawPtr, Alloc) {
     let end = saturating_add(offset, n as u64);
     let rows = trust(RawPtr) { (*e).dirty };
     let lo = first_overlap(rows, offset);
